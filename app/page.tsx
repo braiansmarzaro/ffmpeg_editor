@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback, useRef, useMemo } from "react";
+import { useState, useCallback, useRef, useMemo, useEffect } from "react";
 import TopBar from "./components/TopBar";
 import VideoPreview from "./components/VideoPreview";
 import Timeline from "./components/Timeline";
@@ -8,14 +8,19 @@ import ClipProperties from "./components/ClipProperties";
 import DropZone from "./components/DropZone";
 import { useFFmpeg } from "./hooks/useFFmpeg";
 import {
+  DEFAULT_CLIP_ADJUSTMENTS,
+  DEFAULT_EXPORT_PRESET,
   DEFAULT_TRANSITIONS,
   DEFAULT_WATERMARK,
+  getExportFileMeta,
   getSegments,
-  hasActiveEffects,
+  needsReencodeForExport,
   type AudioOverlay,
   type Clip,
+  type ClipAdjustments,
   type ClipExportSegment,
   type ExportMode,
+  type ExportPreset,
   type TextOverlay,
   type TransitionSettings,
   type WatermarkOverlay,
@@ -25,6 +30,33 @@ import {
   extractWaveform,
   getVideoMetadata,
 } from "./utils/mediaAnalysis";
+import {
+  canRedo,
+  canUndo,
+  createHistory,
+  pushHistory,
+  redoHistory,
+  undoHistory,
+  type HistoryState,
+} from "./utils/history";
+
+interface EditorSnapshot {
+  clips: Clip[];
+  transitions: TransitionSettings;
+  audioOverlay: AudioOverlay | null;
+  textOverlays: TextOverlay[];
+  watermark: WatermarkOverlay;
+  exportPreset: ExportPreset;
+}
+
+const INITIAL_SNAPSHOT: EditorSnapshot = {
+  clips: [],
+  transitions: DEFAULT_TRANSITIONS,
+  audioOverlay: null,
+  textOverlays: [],
+  watermark: DEFAULT_WATERMARK,
+  exportPreset: DEFAULT_EXPORT_PRESET,
+};
 
 export default function Home() {
   const {
@@ -36,25 +68,28 @@ export default function Home() {
     stage,
     error,
     clearError,
+    cancelExport,
     exportProject,
   } = useFFmpeg();
 
   const [projectName, setProjectName] = useState("Untitled Project");
-  const [clips, setClips] = useState<Clip[]>([]);
+  const [history, setHistory] = useState<HistoryState<EditorSnapshot>>(() =>
+    createHistory(INITIAL_SNAPSHOT)
+  );
   const [activeClipId, setActiveClipId] = useState<string | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [exportMode, setExportMode] = useState<ExportMode>("copy");
 
-  // Phase 2 effects state
-  const [transitions, setTransitions] =
-    useState<TransitionSettings>(DEFAULT_TRANSITIONS);
-  const [audioOverlay, setAudioOverlay] = useState<AudioOverlay | null>(null);
-  const [textOverlays, setTextOverlays] = useState<TextOverlay[]>([]);
-  const [watermark, setWatermark] =
-    useState<WatermarkOverlay>(DEFAULT_WATERMARK);
+  const {
+    clips,
+    transitions,
+    audioOverlay,
+    textOverlays,
+    watermark,
+    exportPreset,
+  } = history.present;
 
   const seekFnRef = useRef<((globalTime: number) => void) | null>(null);
-  // Generation counter to discard stale async file ingestions when a newer replacement starts
   const projectGenRef = useRef(0);
 
   const registerSeek = useCallback((fn: (globalTime: number) => void) => {
@@ -69,20 +104,63 @@ export default function Home() {
     }
   }, []);
 
-  const resetProjectEffects = useCallback(() => {
-    setTransitions(DEFAULT_TRANSITIONS);
-    setAudioOverlay((prev) => {
-      if (prev?.url) URL.revokeObjectURL(prev.url);
-      return null;
-    });
-    setTextOverlays([]);
-    setWatermark((prev) => {
-      if (prev.imageUrl) URL.revokeObjectURL(prev.imageUrl);
-      return DEFAULT_WATERMARK;
-    });
+  // Push an editable state mutation onto the undo stack
+  const commitEdit = useCallback(
+    (updater: (prev: EditorSnapshot) => EditorSnapshot) => {
+      setHistory((prev) => pushHistory(prev, updater(prev.present)));
+    },
+    []
+  );
+
+  // Update present state without creating an undo entry (used for background thumbnail/waveform enrichment)
+  const updatePresentSilently = useCallback(
+    (updater: (prev: EditorSnapshot) => EditorSnapshot) => {
+      setHistory((prev) => ({
+        ...prev,
+        present: updater(prev.present),
+      }));
+    },
+    []
+  );
+
+  const handleUndo = useCallback(() => {
+    setHistory((prev) => undoHistory(prev));
   }, []);
 
-  // Build Clip objects with metadata, then asynchronously enrich thumbnails & waveforms
+  const handleRedo = useCallback(() => {
+    setHistory((prev) => redoHistory(prev));
+  }, []);
+
+  // Global Undo (Ctrl/Cmd+Z) and Redo (Ctrl/Cmd+Y, Ctrl/Cmd+Shift+Z) shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          target.isContentEditable
+        ) {
+          return;
+        }
+      }
+
+      const key = e.key.toLowerCase();
+      if (key === "z" && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+      } else if (key === "y" || (key === "z" && e.shiftKey)) {
+        e.preventDefault();
+        handleRedo();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleRedo, handleUndo]);
+
   const ingestFiles = useCallback(
     async (files: File[], replaceExisting: boolean) => {
       const validFiles = files.filter((f) => f.type.startsWith("video/"));
@@ -103,7 +181,6 @@ export default function Home() {
           // Keep zero defaults if metadata fails
         }
 
-        // Discard and revoke immediately if a newer project replacement happened while awaiting
         if (projectGenRef.current !== myGen) {
           URL.revokeObjectURL(url);
           createdClips.forEach((c) => URL.revokeObjectURL(c.url));
@@ -123,6 +200,7 @@ export default function Home() {
           removedSegments: [],
           thumbnails: [],
           waveform: [],
+          adjustments: { ...DEFAULT_CLIP_ADJUSTMENTS },
         });
       }
 
@@ -132,10 +210,19 @@ export default function Home() {
       }
 
       if (replaceExisting) {
-        resetProjectEffects();
-        setClips((prev) => {
-          prev.forEach((c) => URL.revokeObjectURL(c.url));
-          return createdClips;
+        setHistory((prev) => {
+          // Revoke object URLs from previous project's clips & overlays
+          prev.present.clips.forEach((c) => URL.revokeObjectURL(c.url));
+          if (prev.present.audioOverlay?.url) {
+            URL.revokeObjectURL(prev.present.audioOverlay.url);
+          }
+          if (prev.present.watermark.imageUrl) {
+            URL.revokeObjectURL(prev.present.watermark.imageUrl);
+          }
+          return createHistory({
+            ...INITIAL_SNAPSHOT,
+            clips: createdClips,
+          });
         });
         setCurrentTime(0);
         setActiveClipId(createdClips[0]?.id ?? null);
@@ -144,36 +231,35 @@ export default function Home() {
           setProjectName(baseName || "Untitled Project");
         }
       } else {
-        setClips((prev) => {
-          const next = [...prev, ...createdClips];
-          if (prev.length === 0 && createdClips[0]) {
-            const baseName = createdClips[0].name.replace(/\.[^.]+$/, "");
-            setProjectName(baseName || "Untitled Project");
-          }
-          return next;
-        });
+        commitEdit((prev) => ({
+          ...prev,
+          clips: [...prev.clips, ...createdClips],
+        }));
         setActiveClipId((prev) => prev ?? createdClips[0]?.id ?? null);
       }
 
-      // Extract thumbnails & audio waveforms in the background so UI stays instant
       for (const clip of createdClips) {
         extractThumbnails(clip.url, clip.duration, 10).then((thumbs) => {
           if (projectGenRef.current !== myGen || thumbs.length === 0) return;
-          setClips((prev) =>
-            prev.map((c) =>
+          updatePresentSilently((prev) => ({
+            ...prev,
+            clips: prev.clips.map((c) =>
               c.id === clip.id ? { ...c, thumbnails: thumbs } : c
-            )
-          );
+            ),
+          }));
         });
         extractWaveform(clip.file, 80).then((waveform) => {
           if (projectGenRef.current !== myGen || waveform.length === 0) return;
-          setClips((prev) =>
-            prev.map((c) => (c.id === clip.id ? { ...c, waveform } : c))
-          );
+          updatePresentSilently((prev) => ({
+            ...prev,
+            clips: prev.clips.map((c) =>
+              c.id === clip.id ? { ...c, waveform } : c
+            ),
+          }));
         });
       }
     },
-    [resetProjectEffects]
+    [commitEdit, updatePresentSilently]
   );
 
   const handleDropZoneSelect = useCallback(
@@ -199,38 +285,114 @@ export default function Home() {
 
   const handleUpdateClipCuts = useCallback(
     (clipId: string, cuts: number[], removedSegments: number[]) => {
-      setClips((prev) =>
-        prev.map((c) =>
+      commitEdit((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) =>
           c.id === clipId ? { ...c, cuts, removedSegments } : c
-        )
-      );
+        ),
+      }));
     },
-    []
+    [commitEdit]
   );
 
-  const handleMoveClip = useCallback((clipId: string, direction: -1 | 1) => {
-    setClips((prev) => {
-      const idx = prev.findIndex((c) => c.id === clipId);
-      const target = idx + direction;
-      if (idx < 0 || target < 0 || target >= prev.length) return prev;
-      const copy = [...prev];
-      const [moved] = copy.splice(idx, 1);
-      copy.splice(target, 0, moved);
-      return copy;
-    });
-  }, []);
+  const handleClipAdjustmentsChange = useCallback(
+    (clipId: string, adjustments: ClipAdjustments) => {
+      commitEdit((prev) => ({
+        ...prev,
+        clips: prev.clips.map((c) =>
+          c.id === clipId ? { ...c, adjustments } : c
+        ),
+      }));
+    },
+    [commitEdit]
+  );
+
+  const handleMoveClip = useCallback(
+    (clipId: string, direction: -1 | 1) => {
+      commitEdit((prev) => {
+        const idx = prev.clips.findIndex((c) => c.id === clipId);
+        const target = idx + direction;
+        if (idx < 0 || target < 0 || target >= prev.clips.length) return prev;
+        const copy = [...prev.clips];
+        const [moved] = copy.splice(idx, 1);
+        copy.splice(target, 0, moved);
+        return { ...prev, clips: copy };
+      });
+    },
+    [commitEdit]
+  );
 
   const handleRemoveClip = useCallback(
     (clipId: string) => {
-      setClips((prev) => {
-        const target = prev.find((c) => c.id === clipId);
-        if (target) URL.revokeObjectURL(target.url);
-        return prev.filter((c) => c.id !== clipId);
-      });
+      commitEdit((prev) => ({
+        ...prev,
+        clips: prev.clips.filter((c) => c.id !== clipId),
+      }));
       setActiveClipId((prev) => (prev === clipId ? null : prev));
       handleSeek(0);
     },
-    [handleSeek]
+    [commitEdit, handleSeek]
+  );
+
+  const handleTransitionsChange = useCallback(
+    (next: TransitionSettings) => {
+      commitEdit((prev) => ({ ...prev, transitions: next }));
+    },
+    [commitEdit]
+  );
+
+  const handleAudioOverlayChange = useCallback(
+    (next: AudioOverlay | null) => {
+      commitEdit((prev) => ({ ...prev, audioOverlay: next }));
+    },
+    [commitEdit]
+  );
+
+  const handleAudioOverlayTimingChange = useCallback(
+    (startTime: number, endTime: number | null) => {
+      updatePresentSilently((prev) =>
+        prev.audioOverlay
+          ? {
+              ...prev,
+              audioOverlay: { ...prev.audioOverlay, startTime, endTime },
+            }
+          : prev
+      );
+    },
+    [updatePresentSilently]
+  );
+
+  const handleTextOverlaysChange = useCallback(
+    (next: TextOverlay[]) => {
+      commitEdit((prev) => ({ ...prev, textOverlays: next }));
+    },
+    [commitEdit]
+  );
+
+  const handleTextOverlayTimingChange = useCallback(
+    (id: string, startTime: number, endTime: number) => {
+      updatePresentSilently((prev) => ({
+        ...prev,
+        textOverlays: prev.textOverlays.map((c) =>
+          c.id === id ? { ...c, startTime, endTime } : c
+        ),
+      }));
+    },
+    [updatePresentSilently]
+  );
+
+  const handleWatermarkChange = useCallback(
+    (next: WatermarkOverlay) => {
+      commitEdit((prev) => ({ ...prev, watermark: next }));
+    },
+    [commitEdit]
+  );
+
+  const handleExportPresetChange = useCallback(
+    (next: ExportPreset) => {
+      commitEdit((prev) => ({ ...prev, exportPreset: next }));
+    },
+    [commitEdit]
   );
 
   const totalDuration = useMemo(
@@ -241,17 +403,18 @@ export default function Home() {
   const exportOptions = useMemo(
     () => ({
       mode: exportMode,
+      preset: exportPreset,
       transitions,
       audioOverlay,
       textOverlays,
       watermark,
     }),
-    [exportMode, transitions, audioOverlay, textOverlays, watermark]
+    [exportMode, exportPreset, transitions, audioOverlay, textOverlays, watermark]
   );
 
   const autoReencode = useMemo(
-    () => hasActiveEffects(exportOptions),
-    [exportOptions]
+    () => needsReencodeForExport(clips, exportOptions) && exportMode === "copy",
+    [clips, exportMode, exportOptions]
   );
 
   const keptExportSegments: ClipExportSegment[] = useMemo(() => {
@@ -281,7 +444,11 @@ export default function Home() {
   );
 
   const outputDuration = useMemo(
-    () => keptExportSegments.reduce((acc, s) => acc + (s.end - s.start), 0),
+    () =>
+      keptExportSegments.reduce((acc, s) => {
+        const speed = Math.max(0.5, Math.min(2, s.clip.adjustments.speed));
+        return acc + (s.end - s.start) / speed;
+      }, 0),
     [keptExportSegments]
   );
 
@@ -301,6 +468,7 @@ export default function Home() {
     const blob = await exportProject(keptExportSegments, exportOptions);
     if (!blob) return;
 
+    const { ext } = getExportFileMeta(exportPreset.format);
     const safeName =
       projectName
         .trim()
@@ -310,12 +478,13 @@ export default function Home() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `${safeName}.mp4`;
+    a.download = `${safeName}.${ext}`;
     a.click();
     URL.revokeObjectURL(url);
   }, [
     clips.length,
     exportOptions,
+    exportPreset.format,
     exportProject,
     keptExportSegments,
     load,
@@ -329,8 +498,13 @@ export default function Home() {
         projectName={projectName}
         onProjectNameChange={setProjectName}
         onExport={handleExport}
+        onCancelExport={cancelExport}
         onAddClips={handleAddClips}
         onReplaceClip={handleReplaceClip}
+        canUndo={canUndo(history)}
+        canRedo={canRedo(history)}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
         exporting={exporting}
         loading={loading}
         progress={loading ? 0 : progress}
@@ -344,7 +518,6 @@ export default function Home() {
       />
 
       <div className="flex flex-1 min-h-0">
-        {/* Main preview / dropzone */}
         <div className="flex-1 flex flex-col p-3 gap-3 min-w-0 min-h-0">
           {clips.length > 0 ? (
             <VideoPreview
@@ -363,7 +536,6 @@ export default function Home() {
           )}
         </div>
 
-        {/* Right sidebar inspector */}
         <ClipProperties
           clips={clips}
           activeClip={activeClip}
@@ -374,18 +546,20 @@ export default function Home() {
           currentTime={currentTime}
           exportMode={exportMode}
           autoReencode={autoReencode}
+          exportPreset={exportPreset}
+          onExportPresetChange={handleExportPresetChange}
+          onClipAdjustmentsChange={handleClipAdjustmentsChange}
           transitions={transitions}
-          onTransitionsChange={setTransitions}
+          onTransitionsChange={handleTransitionsChange}
           audioOverlay={audioOverlay}
-          onAudioOverlayChange={setAudioOverlay}
+          onAudioOverlayChange={handleAudioOverlayChange}
           textOverlays={textOverlays}
-          onTextOverlaysChange={setTextOverlays}
+          onTextOverlaysChange={handleTextOverlaysChange}
           watermark={watermark}
-          onWatermarkChange={setWatermark}
+          onWatermarkChange={handleWatermarkChange}
         />
       </div>
 
-      {/* Bottom timeline */}
       <Timeline
         clips={clips}
         activeClipId={activeClip?.id ?? null}
@@ -397,7 +571,9 @@ export default function Home() {
         onRemoveClip={handleRemoveClip}
         onSeek={handleSeek}
         audioOverlay={audioOverlay}
+        onAudioOverlayTimingChange={handleAudioOverlayTimingChange}
         textOverlays={textOverlays}
+        onTextOverlayTimingChange={handleTextOverlayTimingChange}
       />
     </div>
   );

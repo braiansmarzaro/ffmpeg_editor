@@ -4,6 +4,19 @@ export interface Segment {
   kept: boolean;
 }
 
+export type AspectRatioPreset = "original" | "16:9" | "9:16" | "1:1";
+export type ClipRotation = 0 | 90 | 180 | 270;
+
+export interface ClipAdjustments {
+  speed: number;
+  volume: number;
+  muted: boolean;
+  aspectRatio: AspectRatioPreset;
+  rotation: ClipRotation;
+  flipH: boolean;
+  flipV: boolean;
+}
+
 export interface Clip {
   id: string;
   file: File;
@@ -16,9 +29,19 @@ export interface Clip {
   removedSegments: number[];
   thumbnails: string[];
   waveform: number[];
+  adjustments: ClipAdjustments;
 }
 
 export type ExportMode = "copy" | "reencode";
+export type ExportFormat = "mp4" | "webm" | "gif" | "mp3";
+export type ExportResolution = "original" | "1080p" | "720p" | "480p";
+export type ExportQuality = "high" | "medium" | "low";
+
+export interface ExportPreset {
+  format: ExportFormat;
+  resolution: ExportResolution;
+  quality: ExportQuality;
+}
 
 export interface TransitionSettings {
   fadeInDuration: number;
@@ -34,6 +57,10 @@ export interface AudioOverlay {
   volume: number;
   ducking: boolean;
   duckAmount: number;
+  /** Start time on the timeline (seconds) */
+  startTime: number;
+  /** End time on the timeline (seconds), or null for full timeline duration */
+  endTime: number | null;
 }
 
 export type CaptionPosition = "top" | "center" | "bottom";
@@ -65,6 +92,7 @@ export interface WatermarkOverlay {
 
 export interface ExportOptions {
   mode: ExportMode;
+  preset: ExportPreset;
   transitions: TransitionSettings;
   audioOverlay: AudioOverlay | null;
   textOverlays: TextOverlay[];
@@ -88,6 +116,22 @@ export interface TimeInterval {
 
 export const LARGE_FILE_THRESHOLD_BYTES = 500 * 1024 * 1024; // 500 MB
 
+export const DEFAULT_CLIP_ADJUSTMENTS: ClipAdjustments = {
+  speed: 1,
+  volume: 1,
+  muted: false,
+  aspectRatio: "original",
+  rotation: 0,
+  flipH: false,
+  flipV: false,
+};
+
+export const DEFAULT_EXPORT_PRESET: ExportPreset = {
+  format: "mp4",
+  resolution: "original",
+  quality: "medium",
+};
+
 export const DEFAULT_TRANSITIONS: TransitionSettings = {
   fadeInDuration: 0,
   fadeOutDuration: 0,
@@ -103,6 +147,103 @@ export const DEFAULT_WATERMARK: WatermarkOverlay = {
   position: "bottom-right",
   opacity: 0.7,
 };
+
+export function hasClipAdjustments(adj: ClipAdjustments): boolean {
+  return (
+    Math.abs(adj.speed - 1) > 0.001 ||
+    Math.abs(adj.volume - 1) > 0.001 ||
+    adj.muted ||
+    adj.aspectRatio !== "original" ||
+    adj.rotation !== 0 ||
+    adj.flipH ||
+    adj.flipV
+  );
+}
+
+export function hasNonDefaultPreset(preset: ExportPreset): boolean {
+  return (
+    preset.format !== "mp4" ||
+    preset.resolution !== "original" ||
+    preset.quality !== "medium"
+  );
+}
+
+export function getCrfForQuality(quality: ExportQuality): number {
+  switch (quality) {
+    case "high":
+      return 18;
+    case "low":
+      return 28;
+    case "medium":
+    default:
+      return 23;
+  }
+}
+
+export function getExportFileMeta(format: ExportFormat): {
+  ext: string;
+  mimeType: string;
+} {
+  switch (format) {
+    case "webm":
+      return { ext: "webm", mimeType: "video/webm" };
+    case "gif":
+      return { ext: "gif", mimeType: "image/gif" };
+    case "mp3":
+      return { ext: "mp3", mimeType: "audio/mpeg" };
+    case "mp4":
+    default:
+      return { ext: "mp4", mimeType: "video/mp4" };
+  }
+}
+
+export function getTargetDimensions(
+  sourceWidth: number,
+  sourceHeight: number,
+  resolution: ExportResolution,
+  aspectRatio: AspectRatioPreset = "original",
+  rotation: ClipRotation = 0
+): { width: number; height: number } {
+  const baseW = sourceWidth > 0 ? sourceWidth : 1280;
+  const baseH = sourceHeight > 0 ? sourceHeight : 720;
+
+  // Swap width/height if rotated 90 or 270 degrees
+  let w = rotation === 90 || rotation === 270 ? baseH : baseW;
+  let h = rotation === 90 || rotation === 270 ? baseW : baseH;
+
+  // Apply aspect ratio crop target
+  if (aspectRatio !== "original") {
+    const targetRatio =
+      aspectRatio === "16:9" ? 16 / 9 : aspectRatio === "9:16" ? 9 / 16 : 1;
+    const currentRatio = w / h;
+    if (currentRatio > targetRatio) {
+      w = Math.round(h * targetRatio);
+    } else {
+      h = Math.round(w / targetRatio);
+    }
+  }
+
+  // Apply resolution scaling cap
+  const maxHeight =
+    resolution === "1080p"
+      ? 1080
+      : resolution === "720p"
+        ? 720
+        : resolution === "480p"
+          ? 480
+          : null;
+
+  if (maxHeight !== null && h > maxHeight) {
+    const scale = maxHeight / h;
+    w = Math.round(w * scale);
+    h = maxHeight;
+  }
+
+  // Ensure even dimensions for video codecs
+  const evenW = Math.max(2, Math.floor(w / 2) * 2);
+  const evenH = Math.max(2, Math.floor(h / 2) * 2);
+  return { width: evenW, height: evenH };
+}
 
 export function getSegments(
   duration: number,
@@ -137,6 +278,18 @@ export function hasActiveEffects(options: ExportOptions): boolean {
     watermark.enabled &&
     (watermark.imageFile !== null || watermark.text.trim().length > 0);
   return hasTransitions || hasAudio || hasCaptions || hasWatermark;
+}
+
+export function needsReencodeForExport(
+  clips: Clip[],
+  options: ExportOptions
+): boolean {
+  return (
+    options.mode === "reencode" ||
+    hasActiveEffects(options) ||
+    hasNonDefaultPreset(options.preset) ||
+    clips.some((c) => hasClipAdjustments(c.adjustments))
+  );
 }
 
 /**

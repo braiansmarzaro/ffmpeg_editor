@@ -39,7 +39,13 @@ interface TimelineProps {
   onRemoveClip: (clipId: string) => void;
   onSeek: (globalTime: number) => void;
   audioOverlay: AudioOverlay | null;
+  onAudioOverlayTimingChange: (startTime: number, endTime: number | null) => void;
   textOverlays: TextOverlay[];
+  onTextOverlayTimingChange: (
+    id: string,
+    startTime: number,
+    endTime: number
+  ) => void;
 }
 
 interface ClipSpan {
@@ -47,6 +53,25 @@ interface ClipSpan {
   globalStart: number;
   globalEnd: number;
 }
+
+type DragState =
+  | { type: "playhead" }
+  | { type: "cut"; clipId: string; cutIndex: number }
+  | {
+      type: "caption";
+      id: string;
+      edge: "move" | "start" | "end";
+      originX: number;
+      origStart: number;
+      origEnd: number;
+    }
+  | {
+      type: "audio";
+      edge: "move" | "start" | "end";
+      originX: number;
+      origStart: number;
+      origEnd: number;
+    };
 
 export default function Timeline({
   clips,
@@ -59,14 +84,12 @@ export default function Timeline({
   onRemoveClip,
   onSeek,
   audioOverlay,
+  onAudioOverlayTimingChange,
   textOverlays,
+  onTextOverlayTimingChange,
 }: TimelineProps) {
   const trackRef = useRef<HTMLDivElement>(null);
-  const [dragging, setDragging] = useState<
-    | { type: "playhead" }
-    | { type: "cut"; clipId: string; cutIndex: number }
-    | null
-  >(null);
+  const [dragging, setDragging] = useState<DragState | null>(null);
   const [bladeMode, setBladeMode] = useState(false);
   const [bladePreview, setBladePreview] = useState<number | null>(null);
   const [zoom, setZoom] = useState(1);
@@ -119,6 +142,17 @@ export default function Timeline({
     [totalDuration]
   );
 
+  const getDeltaTimeFromPx = useCallback(
+    (deltaPx: number) => {
+      const track = trackRef.current;
+      if (!track || totalDuration === 0) return 0;
+      const rect = track.getBoundingClientRect();
+      if (rect.width <= 0) return 0;
+      return (deltaPx / rect.width) * totalDuration;
+    },
+    [totalDuration]
+  );
+
   const addCutAtGlobalTime = useCallback(
     (globalTime: number) => {
       const span = findSpanAtTime(globalTime);
@@ -154,7 +188,6 @@ export default function Timeline({
     addCutAtGlobalTime(currentTime);
   }, [addCutAtGlobalTime, currentTime, totalDuration]);
 
-  // Precision range trim: keeps ONLY [start, end] on the active clip (or adds a cut at start if end is empty)
   const applyPrecisionInput = useCallback(() => {
     setPrecisionError(null);
     const startVal = parseTimeMs(precisionTimeInput);
@@ -165,7 +198,6 @@ export default function Timeline({
 
     const endText = precisionEndInput.trim();
     if (!endText) {
-      // Single timestamp: seek & cut at that exact millisecond
       if (startVal < 0 || startVal > totalDuration) {
         setPrecisionError("Time out of range");
         return;
@@ -181,7 +213,6 @@ export default function Timeline({
       return;
     }
 
-    // Apply exact range trim across the span containing startVal
     const span = findSpanAtTime(startVal);
     if (!span) return;
     if (endVal > span.globalEnd + 0.0005) {
@@ -349,15 +380,16 @@ export default function Timeline({
     setBladePreview(null);
   }, []);
 
-  // Drag handling for playhead and cut markers
+  // Drag handling for playhead, cut markers, caption bars, and audio overlay bar
   useEffect(() => {
     if (!dragging) return;
 
     const handleMouseMove = (e: MouseEvent) => {
-      const globalTime = getTimeFromX(e.clientX);
       if (dragging.type === "playhead") {
+        const globalTime = getTimeFromX(e.clientX);
         onSeek(clamp(globalTime, 0, totalDuration));
       } else if (dragging.type === "cut") {
+        const globalTime = getTimeFromX(e.clientX);
         const span = clipSpans.find((s) => s.clip.id === dragging.clipId);
         if (!span) return;
         const localTime = globalTime - span.globalStart;
@@ -371,6 +403,86 @@ export default function Timeline({
         const newCuts = [...clip.cuts];
         newCuts[idx] = clamp(localTime, minTime, maxTime);
         onUpdateClipCuts(clip.id, newCuts, clip.removedSegments);
+      } else if (dragging.type === "caption") {
+        const dt = getDeltaTimeFromPx(e.clientX - dragging.originX);
+        const minLen = 0.2;
+        if (dragging.edge === "move") {
+          const spanLen = dragging.origEnd - dragging.origStart;
+          const nextStart = clamp(
+            dragging.origStart + dt,
+            0,
+            Math.max(0, totalDuration - spanLen)
+          );
+          onTextOverlayTimingChange(
+            dragging.id,
+            Number(nextStart.toFixed(2)),
+            Number((nextStart + spanLen).toFixed(2))
+          );
+        } else if (dragging.edge === "start") {
+          const nextStart = clamp(
+            dragging.origStart + dt,
+            0,
+            dragging.origEnd - minLen
+          );
+          onTextOverlayTimingChange(
+            dragging.id,
+            Number(nextStart.toFixed(2)),
+            dragging.origEnd
+          );
+        } else {
+          const nextEnd = clamp(
+            dragging.origEnd + dt,
+            dragging.origStart + minLen,
+            totalDuration
+          );
+          onTextOverlayTimingChange(
+            dragging.id,
+            dragging.origStart,
+            Number(nextEnd.toFixed(2))
+          );
+        }
+      } else if (dragging.type === "audio") {
+        const dt = getDeltaTimeFromPx(e.clientX - dragging.originX);
+        const minLen = 0.3;
+        if (dragging.edge === "move") {
+          const spanLen = dragging.origEnd - dragging.origStart;
+          const nextStart = clamp(
+            dragging.origStart + dt,
+            0,
+            Math.max(0, totalDuration - spanLen)
+          );
+          const nextEnd = nextStart + spanLen;
+          onAudioOverlayTimingChange(
+            Number(nextStart.toFixed(2)),
+            nextEnd >= totalDuration - 0.05
+              ? null
+              : Number(nextEnd.toFixed(2))
+          );
+        } else if (dragging.edge === "start") {
+          const nextStart = clamp(
+            dragging.origStart + dt,
+            0,
+            dragging.origEnd - minLen
+          );
+          onAudioOverlayTimingChange(
+            Number(nextStart.toFixed(2)),
+            dragging.origEnd >= totalDuration - 0.05
+              ? null
+              : dragging.origEnd
+          );
+        } else {
+          const nextEnd = clamp(
+            dragging.origEnd + dt,
+            dragging.origStart + minLen,
+            totalDuration
+          );
+          onAudioOverlayTimingChange(
+            dragging.origStart,
+            nextEnd >= totalDuration - 0.05
+              ? null
+              : Number(nextEnd.toFixed(2))
+          );
+        }
       }
     };
 
@@ -385,8 +497,11 @@ export default function Timeline({
   }, [
     clipSpans,
     dragging,
+    getDeltaTimeFromPx,
     getTimeFromX,
+    onAudioOverlayTimingChange,
     onSeek,
+    onTextOverlayTimingChange,
     onUpdateClipCuts,
     totalDuration,
   ]);
@@ -428,6 +543,8 @@ export default function Timeline({
   }
 
   const tickCount = Math.min(40, Math.max(10, Math.round(10 * zoom)));
+  const audioStart = audioOverlay?.startTime ?? 0;
+  const audioEnd = audioOverlay?.endTime ?? totalDuration;
 
   return (
     <div className="bg-surface border-t border-border px-4 py-3 shrink-0 select-none">
@@ -581,7 +698,6 @@ export default function Timeline({
             onMouseMove={handleTrackMouseMove}
             onMouseLeave={handleTrackMouseLeave}
           >
-            {/* Clips & their thumbnails/waveforms/segments */}
             {clipSpans.map((span, clipIdx) => {
               const { clip, globalStart, globalEnd } = span;
               const isSelected = activeSpan?.clip.id === clip.id;
@@ -603,7 +719,6 @@ export default function Timeline({
                   }}
                   onClick={() => onSelectClip(clip.id)}
                 >
-                  {/* Filmstrip thumbnails background */}
                   {clip.thumbnails.length > 0 && (
                     <div className="absolute inset-0 flex opacity-45 pointer-events-none">
                       {clip.thumbnails.map((src, tIdx) => (
@@ -618,7 +733,6 @@ export default function Timeline({
                     </div>
                   )}
 
-                  {/* Audio waveform overlay */}
                   {clip.waveform.length > 0 && (
                     <div className="absolute inset-x-0 bottom-3 h-7 flex items-end gap-[1px] px-0.5 pointer-events-none opacity-65">
                       {clip.waveform.map((peak, wIdx) => (
@@ -631,7 +745,6 @@ export default function Timeline({
                     </div>
                   )}
 
-                  {/* Kept / Removed Segment overlays */}
                   {segs.map((seg, sIdx) => {
                     const segLeft =
                       clip.duration > 0 ? (seg.start / clip.duration) * 100 : 0;
@@ -675,7 +788,6 @@ export default function Timeline({
                     );
                   })}
 
-                  {/* Clip header pill (for multi-clip management) */}
                   {clips.length > 1 && (
                     <div className="absolute top-1 left-1 right-1 flex items-center justify-between gap-1 z-10 pointer-events-none">
                       <span className="text-[10px] font-medium bg-black/65 text-white px-1.5 py-0.5 rounded truncate max-w-[65%]">
@@ -720,7 +832,6 @@ export default function Timeline({
                     </div>
                   )}
 
-                  {/* Cut markers inside this clip */}
                   {clip.cuts.map((cutTime, cIdx) => {
                     const cutLeftPct =
                       clip.duration > 0 ? (cutTime / clip.duration) * 100 : 0;
@@ -763,7 +874,6 @@ export default function Timeline({
               );
             })}
 
-            {/* Blade preview line */}
             {bladeMode && bladePreview !== null && (
               <div
                 className="absolute top-0 bottom-0 w-0.5 bg-accent pointer-events-none z-20"
@@ -775,7 +885,6 @@ export default function Timeline({
               </div>
             )}
 
-            {/* Playhead */}
             <div
               className="absolute top-0 bottom-0 w-0.5 bg-danger z-30"
               style={{ left: `${pct(currentTime)}%` }}
@@ -788,7 +897,6 @@ export default function Timeline({
               <div className="absolute -top-0.5 left-1/2 -translate-x-1/2 w-2.5 h-2.5 bg-danger rounded-full cursor-grab shadow" />
             </div>
 
-            {/* Time ruler ticks */}
             <div className="absolute bottom-0 left-0 right-0 flex justify-between px-1 pb-0.5 pointer-events-none bg-gradient-to-t from-black/45 to-transparent">
               {Array.from({ length: tickCount + 1 }, (_, i) => (
                 <span
@@ -801,50 +909,149 @@ export default function Timeline({
             </div>
           </div>
 
-          {/* Secondary Track: Text Captions */}
+          {/* Interactive Secondary Track: Text Captions (drag to move, edges to resize) */}
           {textOverlays.length > 0 && (
-            <div className="relative h-6 bg-surface-alt/70 rounded flex items-center overflow-hidden border border-border/60">
+            <div className="relative h-7 bg-surface-alt/70 rounded flex items-center overflow-hidden border border-border/60">
               <span className="absolute left-1.5 z-10 text-[9px] text-muted flex items-center gap-1 pointer-events-none">
                 <Type size={10} /> Captions
               </span>
               {textOverlays.map((cap) => {
                 const left = pct(cap.startTime);
                 const width = Math.max(
-                  1,
+                  1.5,
                   pct(Math.min(cap.endTime, totalDuration) - cap.startTime)
                 );
                 return (
                   <div
                     key={cap.id}
-                    onClick={() => onSeek(cap.startTime)}
-                    className="absolute top-0.5 bottom-0.5 rounded bg-emerald-500/25 border border-emerald-500/50 px-1.5 flex items-center cursor-pointer hover:bg-emerald-500/35 truncate"
+                    className="absolute top-0.5 bottom-0.5 rounded bg-emerald-500/25 border border-emerald-500/60 flex items-center cursor-grab active:cursor-grabbing hover:bg-emerald-500/35 group"
                     style={{ left: `${left}%`, width: `${width}%` }}
-                    title={`${cap.text} (${formatTimeMs(cap.startTime)} - ${formatTimeMs(cap.endTime)})`}
+                    title={`Drag to move or resize: ${cap.text} (${formatTimeMs(cap.startTime)} → ${formatTimeMs(cap.endTime)})`}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setDragging({
+                        type: "caption",
+                        id: cap.id,
+                        edge: "move",
+                        originX: e.clientX,
+                        origStart: cap.startTime,
+                        origEnd: cap.endTime,
+                      });
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSeek(cap.startTime);
+                    }}
                   >
-                    <span className="text-[9px] text-emerald-400 truncate font-medium">
+                    {/* Left resize handle */}
+                    <div
+                      className="w-1.5 h-full cursor-ew-resize bg-emerald-500/50 hover:bg-emerald-400 rounded-l shrink-0"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setDragging({
+                          type: "caption",
+                          id: cap.id,
+                          edge: "start",
+                          originX: e.clientX,
+                          origStart: cap.startTime,
+                          origEnd: cap.endTime,
+                        });
+                      }}
+                    />
+                    <span className="text-[9px] text-emerald-400 truncate font-medium px-1 flex-1 pointer-events-none">
                       {cap.text || "(empty)"}
                     </span>
+                    {/* Right resize handle */}
+                    <div
+                      className="w-1.5 h-full cursor-ew-resize bg-emerald-500/50 hover:bg-emerald-400 rounded-r shrink-0"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setDragging({
+                          type: "caption",
+                          id: cap.id,
+                          edge: "end",
+                          originX: e.clientX,
+                          origStart: cap.startTime,
+                          origEnd: cap.endTime,
+                        });
+                      }}
+                    />
                   </div>
                 );
               })}
             </div>
           )}
 
-          {/* Secondary Track: Audio Overlay */}
+          {/* Interactive Secondary Track: Audio Overlay (drag to offset, edges to trim) */}
           {audioOverlay && (
-            <div className="relative h-6 bg-amber-500/15 border border-amber-500/35 rounded px-2 flex items-center gap-1.5 text-[10px] text-amber-500">
-              <Music size={11} className="shrink-0" />
-              <span className="truncate font-medium">{audioOverlay.name}</span>
-              <span className="ml-auto font-mono text-[9px] opacity-80">
-                Vol {Math.round(audioOverlay.volume * 100)}%
-                {audioOverlay.ducking ? " · Ducking" : ""}
-              </span>
+            <div className="relative h-7 bg-surface-alt/70 rounded overflow-hidden border border-border/60">
+              <div
+                className="absolute top-0.5 bottom-0.5 bg-amber-500/20 border border-amber-500/50 rounded flex items-center cursor-grab active:cursor-grabbing hover:bg-amber-500/30"
+                style={{
+                  left: `${pct(audioStart)}%`,
+                  width: `${Math.max(2, pct(Math.max(0.3, audioEnd - audioStart)))}%`,
+                }}
+                title={`Drag to offset or trim audio (${formatTimeMs(audioStart)} → ${formatTimeMs(audioEnd)})`}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setDragging({
+                    type: "audio",
+                    edge: "move",
+                    originX: e.clientX,
+                    origStart: audioStart,
+                    origEnd: audioEnd,
+                  });
+                }}
+              >
+                <div
+                  className="w-1.5 h-full cursor-ew-resize bg-amber-500/60 hover:bg-amber-400 rounded-l shrink-0"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setDragging({
+                      type: "audio",
+                      edge: "start",
+                      originX: e.clientX,
+                      origStart: audioStart,
+                      origEnd: audioEnd,
+                    });
+                  }}
+                />
+                <div className="flex items-center gap-1.5 px-1.5 text-[10px] text-amber-500 flex-1 min-w-0 pointer-events-none">
+                  <Music size={11} className="shrink-0" />
+                  <span className="truncate font-medium">
+                    {audioOverlay.name}
+                  </span>
+                  <span className="ml-auto font-mono text-[9px] opacity-80 shrink-0">
+                    Vol {Math.round(audioOverlay.volume * 100)}%
+                    {audioOverlay.ducking ? " · Duck" : ""}
+                  </span>
+                </div>
+                <div
+                  className="w-1.5 h-full cursor-ew-resize bg-amber-500/60 hover:bg-amber-400 rounded-r shrink-0"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setDragging({
+                      type: "audio",
+                      edge: "end",
+                      originX: e.clientX,
+                      origStart: audioStart,
+                      origEnd: audioEnd,
+                    });
+                  }}
+                />
+              </div>
             </div>
           )}
         </div>
       </div>
 
-      {/* Segment toggle chips (when there are cuts) */}
+      {/* Segment toggle chips */}
       {totalCuts > 0 && (
         <div className="flex flex-wrap gap-1.5 mt-2">
           {allSegments.map((seg, i) => (

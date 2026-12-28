@@ -4,8 +4,15 @@ import { useState, useRef, useCallback } from "react";
 import { FFmpeg } from "@ffmpeg/ffmpeg";
 import { fetchFile, toBlobURL } from "@ffmpeg/util";
 import {
+  getCrfForQuality,
+  getExportFileMeta,
+  getTargetDimensions,
   hasActiveEffects,
+  hasClipAdjustments,
+  hasNonDefaultPreset,
+  mapGlobalTimeToKeptTime,
   mapIntervalToKeptIntervals,
+  type ClipAdjustments,
   type ClipExportSegment,
   type ExportOptions,
   type TimeInterval,
@@ -34,8 +41,65 @@ function getWatermarkOverlayCoords(position: WatermarkPosition): string {
   }
 }
 
+function buildClipVideoFilters(
+  adj: ClipAdjustments,
+  targetW: number,
+  targetH: number,
+  forceNormalize: boolean
+): string[] {
+  const vf: string[] = [];
+
+  if (adj.rotation === 90) vf.push("transpose=1");
+  else if (adj.rotation === 180) vf.push("transpose=1", "transpose=1");
+  else if (adj.rotation === 270) vf.push("transpose=2");
+
+  if (adj.flipH) vf.push("hflip");
+  if (adj.flipV) vf.push("vflip");
+
+  if (adj.aspectRatio === "16:9") {
+    vf.push("crop='min(iw,ih*16/9)':'min(ih,iw*9/16)'");
+  } else if (adj.aspectRatio === "9:16") {
+    vf.push("crop='min(iw,ih*9/16)':'min(ih,iw*16/9)'");
+  } else if (adj.aspectRatio === "1:1") {
+    vf.push("crop='min(iw,ih)':'min(iw,ih)'");
+  }
+
+  if (forceNormalize || adj.aspectRatio !== "original" || adj.rotation !== 0) {
+    vf.push(
+      `scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease`,
+      `pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2`,
+      "setsar=1"
+    );
+  }
+
+  if (Math.abs(adj.speed - 1) > 0.001) {
+    vf.push(`setpts=PTS/${adj.speed.toFixed(3)}`);
+  }
+
+  if (forceNormalize) {
+    vf.push("fps=30");
+  }
+
+  return vf;
+}
+
+function buildClipAudioFilters(adj: ClipAdjustments): string[] {
+  const af: string[] = [];
+  if (Math.abs(adj.speed - 1) > 0.001) {
+    const safeSpeed = Math.max(0.5, Math.min(2.0, adj.speed));
+    af.push(`atempo=${safeSpeed.toFixed(3)}`);
+  }
+  if (adj.muted) {
+    af.push("volume=0");
+  } else if (Math.abs(adj.volume - 1) > 0.001) {
+    af.push(`volume=${adj.volume.toFixed(2)}`);
+  }
+  return af;
+}
+
 export function useFFmpeg() {
   const ffmpegRef = useRef<FFmpeg | null>(null);
+  const cancelledRef = useRef(false);
   const stepRef = useRef<{ current: number; total: number }>({
     current: 0,
     total: 1,
@@ -50,10 +114,30 @@ export function useFFmpeg() {
 
   const clearError = useCallback(() => setError(null), []);
 
+  const cancelExport = useCallback(() => {
+    cancelledRef.current = true;
+    const ffmpeg = ffmpegRef.current;
+    if (ffmpeg) {
+      try {
+        ffmpeg.terminate();
+      } catch {
+        // Ignore termination errors
+      }
+      ffmpegRef.current = null;
+    }
+    setLoaded(false);
+    setLoading(false);
+    setExporting(false);
+    setProgress(0);
+    setStage("");
+    setError("Export cancelled.");
+  }, []);
+
   const load = useCallback(async (): Promise<boolean> => {
     if (loaded && ffmpegRef.current) return true;
     if (loading) return false;
 
+    cancelledRef.current = false;
     setLoading(true);
     setError(null);
     setStage("Loading FFmpeg WebAssembly engine...");
@@ -63,6 +147,7 @@ export function useFFmpeg() {
       ffmpegRef.current = ffmpeg;
 
       ffmpeg.on("progress", ({ progress: p }) => {
+        if (cancelledRef.current) return;
         const clamped = Math.min(1, Math.max(0, isFinite(p) ? p : 0));
         const { current, total } = stepRef.current;
         const overall = Math.round(
@@ -93,6 +178,7 @@ export function useFFmpeg() {
             ),
           });
         } catch {
+          if (cancelledRef.current) return false;
           await ffmpeg.load({
             coreURL: await toBlobURL(
               `${CORE_ST_URL}/ffmpeg-core.js`,
@@ -117,9 +203,11 @@ export function useFFmpeg() {
         });
       }
 
+      if (cancelledRef.current) return false;
       setLoaded(true);
       return true;
     } catch (err) {
+      if (cancelledRef.current) return false;
       const message =
         err instanceof Error ? err.message : "Failed to load FFmpeg engine";
       setError(`FFmpeg failed to initialize: ${message}`);
@@ -139,6 +227,7 @@ export function useFFmpeg() {
       const ffmpeg = ffmpegRef.current;
       if (!ffmpeg || segments.length === 0) return null;
 
+      cancelledRef.current = false;
       setExporting(true);
       setProgress(0);
       setError(null);
@@ -147,54 +236,77 @@ export function useFFmpeg() {
       const trackFile = (name: string) => createdFiles.add(name);
 
       try {
+        const { preset } = options;
+        const { ext, mimeType } = getExportFileMeta(preset.format);
+        const crf = getCrfForQuality(preset.quality);
         const needsEffects = hasActiveEffects(options);
-        const firstClip = segments[0].clip;
-        // Ensure even output dimensions for libx264
-        const targetW =
-          firstClip.width > 0 ? Math.floor(firstClip.width / 2) * 2 : 1280;
-        const targetH =
-          firstClip.height > 0 ? Math.floor(firstClip.height / 2) * 2 : 720;
+        const anyClipAdjusted = segments.some((s) =>
+          hasClipAdjustments(s.clip.adjustments)
+        );
+        const nonDefaultPreset = hasNonDefaultPreset(preset);
 
-        // Distinct source clips may have different codecs, time bases, FPS, or audio layouts
+        const firstClip = segments[0].clip;
+        const { width: targetW, height: targetH } = getTargetDimensions(
+          firstClip.width,
+          firstClip.height,
+          preset.resolution,
+          firstClip.adjustments.aspectRatio,
+          firstClip.adjustments.rotation
+        );
+
         const uniqueClipIds = new Set(segments.map((s) => s.clip.id));
         const hasMultipleClips = uniqueClipIds.size > 1;
 
-        // Re-encode intermediate segments whenever re-encode mode, effects, or multi-clip normalization is required
         const shouldReencodeSegments =
-          options.mode === "reencode" || needsEffects || hasMultipleClips;
+          options.mode === "reencode" ||
+          needsEffects ||
+          hasMultipleClips ||
+          anyClipAdjusted ||
+          nonDefaultPreset;
 
         const keptGlobalRanges: TimeInterval[] = segments.map((s) => ({
           start: s.globalStart,
           end: s.globalEnd,
         }));
 
-        const totalOutputDuration = segments.reduce(
-          (acc, s) => acc + Math.max(0, s.end - s.start),
-          0
-        );
+        // Account for per-clip speed when computing output duration
+        const totalOutputDuration = segments.reduce((acc, s) => {
+          const speed = Math.max(0.5, Math.min(2, s.clip.adjustments.speed));
+          return acc + Math.max(0, (s.end - s.start) / speed);
+        }, 0);
 
+        const needsFinalFormatPass = preset.format !== "mp4";
         const totalSteps =
           segments.length +
           (segments.length > 1 ? 1 : 0) +
-          (needsEffects ? 1 : 0);
+          (needsEffects ? 1 : 0) +
+          (needsFinalFormatPass ? 1 : 0);
         stepRef.current = { current: 0, total: Math.max(1, totalSteps) };
 
-        // Write unique source files to virtual FS
         setStage("Loading source clips into memory...");
         const clipFileMap = new Map<string, string>();
         let clipIndex = 0;
         for (const seg of segments) {
+          if (cancelledRef.current) return null;
           if (!clipFileMap.has(seg.clip.id)) {
             const inputName = `input_${clipIndex++}.mp4`;
             const data = await fetchFile(seg.clip.file);
+            if (cancelledRef.current) return null;
             await ffmpeg.writeFile(inputName, data);
             trackFile(inputName);
             clipFileMap.set(seg.clip.id, inputName);
           }
         }
 
-        // Fast path: single segment, no effects
-        if (segments.length === 1 && !needsEffects) {
+        let mp4ResultFile = "output.mp4";
+
+        // Fast path: single segment, no effects, no adjustments, MP4 original preset
+        if (
+          segments.length === 1 &&
+          !needsEffects &&
+          !anyClipAdjusted &&
+          !nonDefaultPreset
+        ) {
           const seg = segments[0];
           const inputName = clipFileMap.get(seg.clip.id)!;
           setStage(
@@ -217,7 +329,7 @@ export function useFFmpeg() {
                   "-preset",
                   "ultrafast",
                   "-crf",
-                  "23",
+                  String(crf),
                   "-pix_fmt",
                   "yuv420p",
                   "-c:a",
@@ -244,16 +356,20 @@ export function useFFmpeg() {
 
           trackFile("output.mp4");
           const code = await ffmpeg.exec(args);
+          if (cancelledRef.current) return null;
           if (code !== 0) {
             throw new Error(`FFmpeg trim failed with exit code ${code}`);
           }
         } else {
-          // Multi-segment, multi-clip, or effects path
+          // Multi-segment, multi-clip, adjusted, or effects path
           const partNames: string[] = [];
 
           for (let i = 0; i < segments.length; i++) {
+            if (cancelledRef.current) return null;
             const seg = segments[i];
             const segDuration = Math.max(0.05, seg.end - seg.start);
+            const adj = seg.clip.adjustments;
+            const outSegDuration = segDuration / Math.max(0.5, adj.speed);
             const inputName = clipFileMap.get(seg.clip.id)!;
             const partName = `part_${i}.mp4`;
             partNames.push(partName);
@@ -263,28 +379,37 @@ export function useFFmpeg() {
             setStage(`Processing segment ${i + 1} of ${segments.length}...`);
 
             if (shouldReencodeSegments) {
-              const videoFilters = hasMultipleClips
-                ? [
-                    "-vf",
-                    `scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30`,
-                    "-video_track_timescale",
-                    "30000",
-                  ]
+              const forceNorm =
+                hasMultipleClips || preset.resolution !== "original";
+              const vfList = buildClipVideoFilters(
+                adj,
+                targetW,
+                targetH,
+                forceNorm
+              );
+              const afList = buildClipAudioFilters(adj);
+
+              const videoFilterArgs =
+                vfList.length > 0 ? ["-vf", vfList.join(",")] : [];
+              const timescaleArgs = hasMultipleClips
+                ? ["-video_track_timescale", "30000"]
                 : [];
+              const audioFilterArgs =
+                afList.length > 0 ? ["-af", afList.join(",")] : [];
 
               const commonVideoArgs = [
-                ...videoFilters,
+                ...videoFilterArgs,
+                ...timescaleArgs,
                 "-c:v",
                 "libx264",
                 "-preset",
                 "ultrafast",
                 "-crf",
-                "23",
+                String(crf),
                 "-pix_fmt",
                 "yuv420p",
               ];
 
-              // First attempt: map source video + source audio normalized to 48kHz stereo AAC
               const withAudioArgs = [
                 "-ss",
                 seg.start.toFixed(3),
@@ -297,6 +422,7 @@ export function useFFmpeg() {
                 "-map",
                 "0:a:0",
                 ...commonVideoArgs,
+                ...audioFilterArgs,
                 "-c:a",
                 "aac",
                 "-ar",
@@ -309,10 +435,8 @@ export function useFFmpeg() {
               ];
 
               let code = await ffmpeg.exec(withAudioArgs);
+              if (cancelledRef.current) return null;
 
-              // Fallback if this clip has no audio stream:
-              // - For multi-clip concat, synthesize silent stereo audio so all parts share identical stream layout
-              // - For single clip, encode video-only
               if (code !== 0) {
                 const fallbackArgs = hasMultipleClips
                   ? [
@@ -325,7 +449,7 @@ export function useFFmpeg() {
                       "-f",
                       "lavfi",
                       "-t",
-                      segDuration.toFixed(3),
+                      outSegDuration.toFixed(3),
                       "-i",
                       "anullsrc=channel_layout=stereo:sample_rate=48000",
                       "-map",
@@ -342,7 +466,7 @@ export function useFFmpeg() {
                       "-b:a",
                       "128k",
                       "-t",
-                      segDuration.toFixed(3),
+                      outSegDuration.toFixed(3),
                       partName,
                     ]
                   : [
@@ -360,6 +484,7 @@ export function useFFmpeg() {
                     ];
 
                 code = await ffmpeg.exec(fallbackArgs);
+                if (cancelledRef.current) return null;
               }
 
               if (code !== 0) {
@@ -381,6 +506,7 @@ export function useFFmpeg() {
                 "make_zero",
                 partName,
               ]);
+              if (cancelledRef.current) return null;
               if (code !== 0) {
                 throw new Error(
                   `FFmpeg failed on segment ${i + 1} (exit code ${code})`
@@ -403,7 +529,8 @@ export function useFFmpeg() {
             );
             trackFile("concat.txt");
 
-            const mergedTarget = needsEffects ? "base.mp4" : "output.mp4";
+            const mergedTarget =
+              needsEffects || needsFinalFormatPass ? "base.mp4" : "output.mp4";
             trackFile(mergedTarget);
             const code = await ffmpeg.exec([
               "-f",
@@ -416,6 +543,7 @@ export function useFFmpeg() {
               "copy",
               mergedTarget,
             ]);
+            if (cancelledRef.current) return null;
             if (code !== 0) {
               throw new Error(`FFmpeg concat failed (exit code ${code})`);
             }
@@ -424,7 +552,8 @@ export function useFFmpeg() {
 
           if (needsEffects) {
             stepRef.current = {
-              current: totalSteps - 1,
+              current:
+                segments.length + (segments.length > 1 ? 1 : 0),
               total: totalSteps,
             };
             setStage("Applying transitions, audio & visual overlays...");
@@ -436,6 +565,7 @@ export function useFFmpeg() {
             let audioInputIdx: number | null = null;
             if (options.audioOverlay) {
               const audioData = await fetchFile(options.audioOverlay.file);
+              if (cancelledRef.current) return null;
               await ffmpeg.writeFile("bg_audio.mp3", audioData);
               trackFile("bg_audio.mp3");
               extraInputArgs.push("-stream_loop", "-1", "-i", "bg_audio.mp3");
@@ -448,6 +578,7 @@ export function useFFmpeg() {
             if (options.watermark.enabled) {
               if (options.watermark.imageFile) {
                 const wmData = await fetchFile(options.watermark.imageFile);
+                if (cancelledRef.current) return null;
                 await ffmpeg.writeFile("watermark.png", wmData);
                 trackFile("watermark.png");
                 extraInputArgs.push("-i", "watermark.png");
@@ -567,7 +698,7 @@ export function useFFmpeg() {
               currentVideo = nextV;
             }
 
-            // Build audio filter graph (with explicit normalize=0 and source-driven sidechain ducking)
+            // Build audio filter graph (with start/end timing, normalize=0, and source-driven sidechain ducking)
             const buildAudioFilter = (videoHasAudio: boolean) => {
               const aParts: string[] = [];
               let currentAudio: string | null = null;
@@ -596,11 +727,37 @@ export function useFFmpeg() {
 
               if (audioInputIdx !== null && options.audioOverlay) {
                 const baseBgVol = options.audioOverlay.volume.toFixed(2);
-                const durStr = totalOutputDuration.toFixed(3);
+                const bgStartOut = Math.max(
+                  0,
+                  Math.min(
+                    totalOutputDuration,
+                    mapGlobalTimeToKeptTime(
+                      options.audioOverlay.startTime,
+                      keptGlobalRanges
+                    )
+                  )
+                );
+                const bgEndOut =
+                  options.audioOverlay.endTime !== null
+                    ? Math.max(
+                        bgStartOut + 0.1,
+                        Math.min(
+                          totalOutputDuration,
+                          mapGlobalTimeToKeptTime(
+                            options.audioOverlay.endTime,
+                            keptGlobalRanges
+                          )
+                        )
+                      )
+                    : totalOutputDuration;
+                const bgPlayDur = Math.max(0.1, bgEndOut - bgStartOut);
+                const delayMs = Math.round(bgStartOut * 1000);
+                const delayFilter =
+                  delayMs > 10 ? `,adelay=${delayMs}|${delayMs}` : "";
 
                 if (videoHasAudio) {
                   aParts.push(
-                    `[${audioInputIdx}:a]volume=${baseBgVol},atrim=0:${durStr},asetpts=PTS-STARTPTS[bg_a]`
+                    `[${audioInputIdx}:a]volume=${baseBgVol},atrim=0:${bgPlayDur.toFixed(3)},asetpts=PTS-STARTPTS${delayFilter}[bg_a]`
                   );
                   const mixOut = aFadeList.length > 0 ? "[amixed]" : "[aout]";
 
@@ -629,8 +786,9 @@ export function useFFmpeg() {
                 } else {
                   const bgChain = [
                     `volume=${baseBgVol}`,
-                    `atrim=0:${durStr}`,
+                    `atrim=0:${bgPlayDur.toFixed(3)}`,
                     `asetpts=PTS-STARTPTS`,
+                    ...(delayMs > 10 ? [`adelay=${delayMs}|${delayMs}`] : []),
                     ...aFadeList,
                   ];
                   aParts.push(
@@ -645,6 +803,11 @@ export function useFFmpeg() {
 
               return { aParts, currentAudio };
             };
+
+            const effectsOutFile = needsFinalFormatPass
+              ? "effects.mp4"
+              : "output.mp4";
+            trackFile(effectsOutFile);
 
             const runEffectsPass = async (videoHasAudio: boolean) => {
               const { aParts, currentAudio } = buildAudioFilter(videoHasAudio);
@@ -673,7 +836,7 @@ export function useFFmpeg() {
                 "-preset",
                 "ultrafast",
                 "-crf",
-                "23",
+                String(crf),
                 "-pix_fmt",
                 "yuv420p"
               );
@@ -684,46 +847,127 @@ export function useFFmpeg() {
                 args.push("-an");
               }
 
-              // Bound export by intended output video duration rather than -shortest
               args.push(
                 "-t",
                 totalOutputDuration.toFixed(3),
                 "-movflags",
                 "+faststart",
-                "output.mp4"
+                effectsOutFile
               );
               return ffmpeg.exec(args);
             };
 
-            trackFile("output.mp4");
             let code = await runEffectsPass(true);
+            if (cancelledRef.current) return null;
             if (code !== 0) {
               code = await runEffectsPass(false);
+              if (cancelledRef.current) return null;
             }
             if (code !== 0) {
               throw new Error(
                 `FFmpeg effects pass failed with exit code ${code}`
               );
             }
+            mp4ResultFile = effectsOutFile;
+          } else {
+            mp4ResultFile = baseFile;
           }
         }
 
+        // Optional final transcode for WebM, GIF, or MP3 audio-only
+        let finalFile = mp4ResultFile;
+        if (needsFinalFormatPass) {
+          stepRef.current = { current: totalSteps - 1, total: totalSteps };
+          finalFile = `output.${ext}`;
+          trackFile(finalFile);
+
+          if (preset.format === "webm") {
+            setStage("Encoding WebM video...");
+            const code = await ffmpeg.exec([
+              "-i",
+              mp4ResultFile,
+              "-c:v",
+              "libvpx",
+              "-crf",
+              String(crf),
+              "-b:v",
+              preset.quality === "high"
+                ? "2M"
+                : preset.quality === "low"
+                  ? "600k"
+                  : "1M",
+              "-c:a",
+              "libvorbis",
+              finalFile,
+            ]);
+            if (cancelledRef.current) return null;
+            if (code !== 0) {
+              throw new Error(`WebM encoding failed (exit code ${code})`);
+            }
+          } else if (preset.format === "gif") {
+            setStage("Generating animated GIF...");
+            const gifWidth = Math.min(480, targetW);
+            const code = await ffmpeg.exec([
+              "-i",
+              mp4ResultFile,
+              "-vf",
+              `fps=12,scale=${gifWidth}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse`,
+              "-loop",
+              "0",
+              finalFile,
+            ]);
+            if (cancelledRef.current) return null;
+            if (code !== 0) {
+              throw new Error(`GIF encoding failed (exit code ${code})`);
+            }
+          } else if (preset.format === "mp3") {
+            setStage("Extracting MP3 audio...");
+            const q =
+              preset.quality === "high"
+                ? "2"
+                : preset.quality === "low"
+                  ? "6"
+                  : "4";
+            const code = await ffmpeg.exec([
+              "-i",
+              mp4ResultFile,
+              "-vn",
+              "-c:a",
+              "libmp3lame",
+              "-q:a",
+              q,
+              finalFile,
+            ]);
+            if (cancelledRef.current) return null;
+            if (code !== 0) {
+              throw new Error(
+                `MP3 audio extraction failed (exit code ${code})`
+              );
+            }
+          }
+        }
+
+        if (cancelledRef.current) return null;
+
         setProgress(100);
         setStage("Finalizing download...");
-        const outputData = await ffmpeg.readFile("output.mp4");
+        const outputData = await ffmpeg.readFile(finalFile);
         const uint8 = outputData as Uint8Array;
-        return new Blob([new Uint8Array(uint8)], { type: "video/mp4" });
+        return new Blob([new Uint8Array(uint8)], { type: mimeType });
       } catch (err) {
+        if (cancelledRef.current) return null;
         const message =
           err instanceof Error ? err.message : "Export failed unexpectedly";
         setError(message);
         return null;
       } finally {
-        for (const fileName of createdFiles) {
-          try {
-            await ffmpeg.deleteFile(fileName);
-          } catch {
-            // Ignore cleanup errors for files that weren't created
+        if (!cancelledRef.current && ffmpegRef.current) {
+          for (const fileName of createdFiles) {
+            try {
+              await ffmpegRef.current.deleteFile(fileName);
+            } catch {
+              // Ignore cleanup errors
+            }
           }
         }
         setExporting(false);
@@ -743,6 +987,7 @@ export function useFFmpeg() {
     stage,
     error,
     clearError,
+    cancelExport,
     exportProject,
   };
 }

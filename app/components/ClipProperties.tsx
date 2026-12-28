@@ -16,13 +16,29 @@ import {
   Trash2,
   AlertTriangle,
   Upload,
+  RotateCw,
+  FlipHorizontal2,
+  FlipVertical2,
+  Volume2,
+  VolumeX,
+  Gauge,
+  Settings2,
 } from "lucide-react";
 import {
+  DEFAULT_CLIP_ADJUSTMENTS,
+  hasClipAdjustments,
   LARGE_FILE_THRESHOLD_BYTES,
+  type AspectRatioPreset,
   type AudioOverlay,
   type CaptionPosition,
   type Clip,
+  type ClipAdjustments,
+  type ClipRotation,
+  type ExportFormat,
   type ExportMode,
+  type ExportPreset,
+  type ExportQuality,
+  type ExportResolution,
   type TextOverlay,
   type TransitionSettings,
   type WatermarkOverlay,
@@ -40,6 +56,12 @@ interface ClipPropertiesProps {
   currentTime: number;
   exportMode: ExportMode;
   autoReencode: boolean;
+  exportPreset: ExportPreset;
+  onExportPresetChange: (preset: ExportPreset) => void;
+  onClipAdjustmentsChange: (
+    clipId: string,
+    adjustments: ClipAdjustments
+  ) => void;
   transitions: TransitionSettings;
   onTransitionsChange: (t: TransitionSettings) => void;
   audioOverlay: AudioOverlay | null;
@@ -60,6 +82,9 @@ export default function ClipProperties({
   currentTime,
   exportMode,
   autoReencode,
+  exportPreset,
+  onExportPresetChange,
+  onClipAdjustmentsChange,
   transitions,
   onTransitionsChange,
   audioOverlay,
@@ -96,6 +121,8 @@ export default function ClipProperties({
       volume: 0.4,
       ducking: true,
       duckAmount: 0.5,
+      startTime: 0,
+      endTime: null,
     });
     e.target.value = "";
   };
@@ -114,7 +141,10 @@ export default function ClipProperties({
   };
 
   const addCaption = () => {
-    const start = Math.max(0, Math.min(currentTime, Math.max(0, totalDuration - 0.5)));
+    const start = Math.max(
+      0,
+      Math.min(currentTime, Math.max(0, totalDuration - 0.5))
+    );
     const end = Math.min(totalDuration || 5, start + 3);
     const newCaption: TextOverlay = {
       id: `cap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -152,6 +182,19 @@ export default function ClipProperties({
     );
   }
 
+  const adj = activeClip?.adjustments ?? DEFAULT_CLIP_ADJUSTMENTS;
+  const clipAdjusted = activeClip ? hasClipAdjustments(adj) : false;
+
+  const updateAdj = (patch: Partial<ClipAdjustments>) => {
+    if (!activeClip) return;
+    onClipAdjustmentsChange(activeClip.id, { ...adj, ...patch });
+  };
+
+  const rotateNext = () => {
+    const next = (((adj.rotation + 90) % 360) as ClipRotation);
+    updateAdj({ rotation: next });
+  };
+
   return (
     <aside className="w-72 bg-surface border-l border-border flex flex-col shrink-0 min-h-0">
       {/* Tabs */}
@@ -183,7 +226,7 @@ export default function ClipProperties({
       {/* Tab Body */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4">
         {tab === "properties" ? (
-          <div className="space-y-3">
+          <div className="space-y-4">
             {hasLargeFile && (
               <div className="flex items-start gap-2 p-2.5 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-500 text-[11px]">
                 <AlertTriangle size={14} className="shrink-0 mt-0.5" />
@@ -194,82 +237,288 @@ export default function ClipProperties({
               </div>
             )}
 
-            {activeClip && (
-              <>
-                <PropertyRow
-                  icon={<FileVideo size={14} />}
-                  label={clips.length > 1 ? "Selected Clip" : "File"}
-                  value={activeClip.name}
-                />
+            {/* Clip Metadata */}
+            <div className="space-y-2.5">
+              {activeClip && (
+                <>
+                  <PropertyRow
+                    icon={<FileVideo size={14} />}
+                    label={clips.length > 1 ? "Selected Clip" : "File"}
+                    value={activeClip.name}
+                  />
+                  <PropertyRow
+                    icon={<Film size={14} />}
+                    label={clips.length > 1 ? "Total Size" : "Size"}
+                    value={formatFileSize(
+                      clips.length > 1 ? totalSize : activeClip.file.size
+                    )}
+                  />
+                  <PropertyRow
+                    icon={<Clock size={14} />}
+                    label="Timeline Duration"
+                    value={formatTimeShort(totalDuration)}
+                  />
+                  <PropertyRow
+                    icon={<Maximize2 size={14} />}
+                    label="Resolution"
+                    value={
+                      activeClip.width > 0
+                        ? `${activeClip.width} × ${activeClip.height}`
+                        : "—"
+                    }
+                  />
+                </>
+              )}
+
+              {clips.length > 1 && (
                 <PropertyRow
                   icon={<Film size={14} />}
-                  label={clips.length > 1 ? "Total Size" : "Size"}
-                  value={formatFileSize(
-                    clips.length > 1 ? totalSize : activeClip.file.size
-                  )}
+                  label="Clips on Timeline"
+                  value={`${clips.length} clips`}
                 />
-                <PropertyRow
-                  icon={<Clock size={14} />}
-                  label="Timeline Duration"
-                  value={formatTimeShort(totalDuration)}
-                />
-                <PropertyRow
-                  icon={<Maximize2 size={14} />}
-                  label="Resolution"
-                  value={
-                    activeClip.width > 0
-                      ? `${activeClip.width} × ${activeClip.height}`
-                      : "—"
-                  }
-                />
-                <PropertyRow
-                  icon={<Film size={14} />}
-                  label="Type"
-                  value={activeClip.file.type || "video/mp4"}
-                />
-              </>
-            )}
+              )}
 
-            {clips.length > 1 && (
-              <PropertyRow
-                icon={<Film size={14} />}
-                label="Clips on Timeline"
-                value={`${clips.length} clips`}
-              />
-            )}
-
-            {cutCount > 0 && (
-              <>
-                <PropertyRow
-                  icon={<Scissors size={14} />}
-                  label="Cuts"
-                  value={`${cutCount}`}
-                />
-                <PropertyRow
-                  icon={<Film size={14} />}
-                  label="Kept segments"
-                  value={`${keptSegmentCount}`}
-                />
-                <PropertyRow
-                  icon={<Clock size={14} />}
-                  label="Output duration"
-                  value={formatTimeMs(outputDuration)}
-                />
-              </>
-            )}
-
-            <div className="pt-2 border-t border-border">
-              <p className="text-[10px] uppercase tracking-wider text-muted mb-1">
-                Export Engine
-              </p>
-              <p className="text-xs text-foreground">
-                {autoReencode
-                  ? "Re-encode (Auto — filters/overlays active)"
-                  : exportMode === "reencode"
-                    ? "Re-encode (H.264 / AAC — frame-accurate)"
-                    : "Stream Copy (-c copy — instant)"}
-              </p>
+              {cutCount > 0 && (
+                <>
+                  <PropertyRow
+                    icon={<Scissors size={14} />}
+                    label="Cuts / Kept"
+                    value={`${cutCount} cuts · ${keptSegmentCount} kept`}
+                  />
+                  <PropertyRow
+                    icon={<Clock size={14} />}
+                    label="Output duration"
+                    value={formatTimeMs(outputDuration)}
+                  />
+                </>
+              )}
             </div>
+
+            {/* Per-Clip Adjustments */}
+            {activeClip && (
+              <section className="pt-3 border-t border-border space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold">
+                    <Gauge size={13} className="text-accent" />
+                    <span>Clip Adjustments</span>
+                  </div>
+                  {clipAdjusted && (
+                    <button
+                      onClick={() =>
+                        onClipAdjustmentsChange(
+                          activeClip.id,
+                          DEFAULT_CLIP_ADJUSTMENTS
+                        )
+                      }
+                      className="text-[10px] text-accent hover:underline"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+
+                <div className="space-y-2.5 bg-surface-alt/50 p-2.5 rounded-lg border border-border">
+                  {/* Speed */}
+                  <div>
+                    <div className="flex justify-between text-[11px] mb-1">
+                      <span className="text-muted">Playback Speed</span>
+                      <span className="font-mono">{adj.speed.toFixed(1)}x</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={2}
+                      step={0.1}
+                      value={adj.speed}
+                      onChange={(e) =>
+                        updateAdj({ speed: parseFloat(e.target.value) })
+                      }
+                      className="w-full h-1 bg-border rounded-lg appearance-none cursor-pointer"
+                    />
+                  </div>
+
+                  {/* Per-clip Volume & Mute */}
+                  <div>
+                    <div className="flex items-center justify-between text-[11px] mb-1">
+                      <span className="text-muted">Clip Volume</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono">
+                          {adj.muted
+                            ? "Muted"
+                            : `${Math.round(adj.volume * 100)}%`}
+                        </span>
+                        <button
+                          onClick={() => updateAdj({ muted: !adj.muted })}
+                          className={`p-0.5 rounded transition-colors ${
+                            adj.muted
+                              ? "text-danger bg-danger/15"
+                              : "text-muted hover:text-foreground"
+                          }`}
+                          title={adj.muted ? "Unmute clip" : "Mute clip"}
+                        >
+                          {adj.muted ? (
+                            <VolumeX size={12} />
+                          ) : (
+                            <Volume2 size={12} />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={2}
+                      step={0.05}
+                      disabled={adj.muted}
+                      value={adj.volume}
+                      onChange={(e) =>
+                        updateAdj({ volume: parseFloat(e.target.value) })
+                      }
+                      className="w-full h-1 bg-border rounded-lg appearance-none cursor-pointer disabled:opacity-40"
+                    />
+                  </div>
+
+                  {/* Aspect Ratio / Crop */}
+                  <div>
+                    <p className="text-[11px] text-muted mb-1">
+                      Crop / Aspect Ratio
+                    </p>
+                    <div className="grid grid-cols-4 gap-1">
+                      {(["original", "16:9", "9:16", "1:1"] as AspectRatioPreset[]).map(
+                        (ratio) => (
+                          <button
+                            key={ratio}
+                            onClick={() => updateAdj({ aspectRatio: ratio })}
+                            className={`text-[10px] py-1 rounded border transition-colors ${
+                              adj.aspectRatio === ratio
+                                ? "bg-accent text-white border-accent"
+                                : "bg-surface border-border text-foreground hover:bg-border/50"
+                            }`}
+                          >
+                            {ratio === "original" ? "Orig" : ratio}
+                          </button>
+                        )
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Rotate & Flip */}
+                  <div className="flex items-center gap-1.5 pt-0.5">
+                    <button
+                      onClick={rotateNext}
+                      className="flex-1 flex items-center justify-center gap-1 text-[10px] py-1 rounded bg-surface border border-border hover:bg-border/50 transition-colors"
+                      title="Rotate 90 degrees clockwise"
+                    >
+                      <RotateCw size={11} />
+                      <span>{adj.rotation}°</span>
+                    </button>
+                    <button
+                      onClick={() => updateAdj({ flipH: !adj.flipH })}
+                      className={`flex-1 flex items-center justify-center gap-1 text-[10px] py-1 rounded border transition-colors ${
+                        adj.flipH
+                          ? "bg-accent text-white border-accent"
+                          : "bg-surface border-border hover:bg-border/50"
+                      }`}
+                      title="Flip horizontally"
+                    >
+                      <FlipHorizontal2 size={11} />
+                      <span>Flip H</span>
+                    </button>
+                    <button
+                      onClick={() => updateAdj({ flipV: !adj.flipV })}
+                      className={`flex-1 flex items-center justify-center gap-1 text-[10px] py-1 rounded border transition-colors ${
+                        adj.flipV
+                          ? "bg-accent text-white border-accent"
+                          : "bg-surface border-border hover:bg-border/50"
+                      }`}
+                      title="Flip vertically"
+                    >
+                      <FlipVertical2 size={11} />
+                      <span>Flip V</span>
+                    </button>
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {/* Export Presets */}
+            <section className="pt-3 border-t border-border space-y-2.5">
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                <Settings2 size={13} className="text-accent" />
+                <span>Export Preset</span>
+              </div>
+
+              <div className="space-y-2 bg-surface-alt/50 p-2.5 rounded-lg border border-border">
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="text-[10px] text-muted">
+                    Format
+                    <select
+                      value={exportPreset.format}
+                      onChange={(e) =>
+                        onExportPresetChange({
+                          ...exportPreset,
+                          format: e.target.value as ExportFormat,
+                        })
+                      }
+                      className="w-full mt-0.5 text-[11px] bg-surface border border-border rounded px-1.5 py-1 text-foreground"
+                    >
+                      <option value="mp4">MP4 (H.264)</option>
+                      <option value="webm">WebM (VP8)</option>
+                      <option value="gif">GIF (Animated)</option>
+                      <option value="mp3">MP3 (Audio Only)</option>
+                    </select>
+                  </label>
+
+                  <label className="text-[10px] text-muted">
+                    Quality
+                    <select
+                      value={exportPreset.quality}
+                      onChange={(e) =>
+                        onExportPresetChange({
+                          ...exportPreset,
+                          quality: e.target.value as ExportQuality,
+                        })
+                      }
+                      className="w-full mt-0.5 text-[11px] bg-surface border border-border rounded px-1.5 py-1 text-foreground"
+                    >
+                      <option value="high">High</option>
+                      <option value="medium">Medium</option>
+                      <option value="low">Low (Small)</option>
+                    </select>
+                  </label>
+                </div>
+
+                {exportPreset.format !== "mp3" && (
+                  <label className="block text-[10px] text-muted">
+                    Resolution
+                    <select
+                      value={exportPreset.resolution}
+                      onChange={(e) =>
+                        onExportPresetChange({
+                          ...exportPreset,
+                          resolution: e.target.value as ExportResolution,
+                        })
+                      }
+                      className="w-full mt-0.5 text-[11px] bg-surface border border-border rounded px-1.5 py-1 text-foreground"
+                    >
+                      <option value="original">Original</option>
+                      <option value="1080p">1080p (Full HD)</option>
+                      <option value="720p">720p (HD)</option>
+                      <option value="480p">480p (SD)</option>
+                    </select>
+                  </label>
+                )}
+
+                <p className="text-[10px] text-muted pt-0.5">
+                  Engine:{" "}
+                  {autoReencode
+                    ? "Re-encode (Auto)"
+                    : exportMode === "reencode"
+                      ? "Re-encode (Accurate)"
+                      : "Stream Copy (-c copy)"}
+                </p>
+              </div>
+            </section>
           </div>
         ) : (
           <div className="space-y-5">
@@ -465,6 +714,11 @@ export default function ClipProperties({
                       />
                     </div>
                   )}
+
+                  <p className="text-[10px] text-muted">
+                    Drag or trim the amber audio track on the timeline to offset
+                    start/end.
+                  </p>
                 </div>
               ) : (
                 <p className="text-[11px] text-muted">

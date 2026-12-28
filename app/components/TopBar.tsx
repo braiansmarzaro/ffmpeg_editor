@@ -10,6 +10,9 @@ import {
   RefreshCw,
   AlertCircle,
   X,
+  Undo2,
+  Redo2,
+  Square,
 } from "lucide-react";
 import { useTheme } from "../hooks/useTheme";
 import type { ExportMode } from "../types/editor";
@@ -18,8 +21,13 @@ interface TopBarProps {
   projectName: string;
   onProjectNameChange: (name: string) => void;
   onExport: () => void;
+  onCancelExport: () => void;
   onAddClips: (files: FileList) => void;
   onReplaceClip: (files: FileList) => void;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
   exporting: boolean;
   loading: boolean;
   progress: number;
@@ -36,8 +44,13 @@ export default function TopBar({
   projectName,
   onProjectNameChange,
   onExport,
+  onCancelExport,
   onAddClips,
   onReplaceClip,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
   exporting,
   loading,
   progress,
@@ -74,7 +87,7 @@ export default function TopBar({
           />
         </div>
 
-        {/* Right: File controls, export mode, theme, Export */}
+        {/* Right: Undo/Redo, File controls, export mode, theme, Export */}
         <div className="flex items-center gap-2 shrink-0">
           <input
             ref={addInputRef}
@@ -104,6 +117,27 @@ export default function TopBar({
 
           {hasVideo && (
             <>
+              <div className="flex items-center gap-0.5 mr-1 border-r border-border pr-2">
+                <button
+                  onClick={onUndo}
+                  disabled={!canUndo || busy}
+                  className="p-1.5 rounded-lg hover:bg-surface-alt disabled:opacity-35 transition-colors"
+                  title="Undo (Ctrl+Z)"
+                  aria-label="Undo"
+                >
+                  <Undo2 size={15} />
+                </button>
+                <button
+                  onClick={onRedo}
+                  disabled={!canRedo || busy}
+                  className="p-1.5 rounded-lg hover:bg-surface-alt disabled:opacity-35 transition-colors"
+                  title="Redo (Ctrl+Y or Ctrl+Shift+Z)"
+                  aria-label="Redo"
+                >
+                  <Redo2 size={15} />
+                </button>
+              </div>
+
               <button
                 onClick={() => addInputRef.current?.click()}
                 disabled={busy}
@@ -132,7 +166,7 @@ export default function TopBar({
                 }
                 title={
                   autoReencode
-                    ? "Re-encode is automatically enabled because effects/overlays are active"
+                    ? "Re-encode is automatically enabled because effects, clip adjustments, or format presets are active"
                     : "Choose Fast Stream Copy or Frame-Accurate Re-encode"
                 }
                 className="text-xs bg-surface-alt border border-border rounded-lg px-2 py-1.5 text-foreground focus:outline-none focus:border-accent disabled:opacity-70"
@@ -173,7 +207,7 @@ export default function TopBar({
         </div>
       </div>
 
-      {/* Encoding progress bar strip */}
+      {/* Encoding progress bar strip with Cancel button */}
       {busy && (
         <div className="px-4 py-1.5 bg-surface-alt/70 border-t border-border flex items-center gap-3">
           <div className="flex-1 h-2 bg-border rounded-full overflow-hidden">
@@ -181,17 +215,27 @@ export default function TopBar({
               className={`h-full bg-accent transition-all duration-200 ${
                 loading ? "w-1/3 animate-pulse" : ""
               }`}
-              style={loading ? undefined : { width: `${Math.max(2, progress)}%` }}
+              style={
+                loading ? undefined : { width: `${Math.max(2, progress)}%` }
+              }
             />
           </div>
           <span className="text-[11px] font-mono text-muted shrink-0">
             {stage || (loading ? "Initializing FFmpeg..." : "Processing...")}{" "}
             {!loading && `(${progress}%)`}
           </span>
+          <button
+            onClick={onCancelExport}
+            className="flex items-center gap-1 px-2 py-0.5 rounded bg-danger/15 hover:bg-danger/25 text-danger text-[11px] font-medium transition-colors shrink-0"
+            title="Cancel export"
+          >
+            <Square size={10} />
+            <span>Cancel</span>
+          </button>
         </div>
       )}
 
-      {/* Error banner */}
+      {/* Error / status banner */}
       {error && (
         <div className="px-4 py-2 bg-danger/15 border-t border-danger/30 text-danger text-xs flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
