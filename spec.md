@@ -53,10 +53,11 @@ After the MVP, the following features will be integrated:
 | **UI Responsiveness** | Offload all FFmpeg operations to a **Web Worker** to keep the UI at 60fps. |
 
 ## 6. Implementation Tasklist
-1. [ ] Initialize Next.js project with Tailwind CSS.
-2. [ ] Integrate `@ffmpeg/ffmpeg` and `@ffmpeg/util`.
-3. [ ] Set up SharedArrayBuffer headers in `next.config.js`.
-4. [ ] Build the Video Preview and Custom Seekbar.
-5. [ ] Implement the FFmpeg "Trim" command logic.
-6. [ ] Create the "Pro" Dark Mode UI layout.
-7. [ ] Add a progress bar for the encoding process.
+1. [x] Initialize Next.js project with Tailwind CSS.
+2. [x] Integrate `@ffmpeg/ffmpeg` and `@ffmpeg/util`.
+3. [x] Set up SharedArrayBuffer headers in `next.config.ts`.
+4. [x] Build the Video Preview and Custom Seekbar.
+5. [x] Implement the FFmpeg "Trim" command logic (Stream Copy + Re-encode fallback).
+6. [x] Create the "Pro" Dark Mode UI layout.
+7. [x] Add a progress bar for the encoding process.
+8. [x] Phase 2: Multi-Clip timeline & `concat` merging, Fade transitions, Audio Overlays with ducking, and Text/Watermark overlays.

@@ -1,38 +1,63 @@
 "use client";
 
-import { useCallback, useState } from "react";
-import { Upload } from "lucide-react";
+import { useCallback, useRef, useState } from "react";
+import { Upload, AlertTriangle } from "lucide-react";
+import { LARGE_FILE_THRESHOLD_BYTES } from "../types/editor";
 
 interface DropZoneProps {
-  onFileSelect: (file: File) => void;
+  onFilesSelect: (files: File[]) => void;
 }
 
-export default function DropZone({ onFileSelect }: DropZoneProps) {
+export default function DropZone({ onFilesSelect }: DropZoneProps) {
   const [dragOver, setDragOver] = useState(false);
+  const [warning, setWarning] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const processFiles = useCallback(
+    (fileList: FileList | null) => {
+      if (!fileList || fileList.length === 0) return;
+      const valid = Array.from(fileList).filter((f) =>
+        f.type.startsWith("video/")
+      );
+      if (valid.length === 0) {
+        setWarning("Please select valid video files (MP4 H.264/AAC recommended).");
+        return;
+      }
+
+      const oversized = valid.filter((f) => f.size > LARGE_FILE_THRESHOLD_BYTES);
+      if (oversized.length > 0) {
+        setWarning(
+          `${oversized[0].name} exceeds 500 MB. Browser memory limits may slow down or fail during export.`
+        );
+      } else {
+        setWarning(null);
+      }
+
+      onFilesSelect(valid);
+    },
+    [onFilesSelect]
+  );
 
   const handleDrop = useCallback(
     (e: React.DragEvent) => {
       e.preventDefault();
       setDragOver(false);
-      const file = e.dataTransfer.files[0];
-      if (file && file.type.startsWith("video/")) {
-        onFileSelect(file);
-      }
+      processFiles(e.dataTransfer.files);
     },
-    [onFileSelect]
+    [processFiles]
   );
 
   const handleFileInput = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
-      const file = e.target.files?.[0];
-      if (file) onFileSelect(file);
+      processFiles(e.target.files);
+      e.target.value = "";
     },
-    [onFileSelect]
+    [processFiles]
   );
 
   return (
     <div
-      className={`flex-1 flex flex-col items-center justify-center rounded-lg border-2 border-dashed transition-colors cursor-pointer ${
+      className={`flex-1 flex flex-col items-center justify-center rounded-lg border-2 border-dashed transition-colors cursor-pointer p-6 ${
         dragOver
           ? "border-accent bg-accent/10"
           : "border-border hover:border-muted"
@@ -43,18 +68,30 @@ export default function DropZone({ onFileSelect }: DropZoneProps) {
       }}
       onDragLeave={() => setDragOver(false)}
       onDrop={handleDrop}
-      onClick={() => document.getElementById("file-input")?.click()}
+      onClick={() => inputRef.current?.click()}
     >
       <Upload size={48} className="text-muted mb-4" />
       <p className="text-foreground font-medium mb-1">
-        Drop your video here
+        Drop your video(s) here
       </p>
-      <p className="text-muted text-sm">or click to browse</p>
-      <p className="text-muted/60 text-xs mt-2">Supports MP4 (H.264/AAC)</p>
+      <p className="text-muted text-sm">or click to browse (supports multiple clips)</p>
+      <p className="text-muted/60 text-xs mt-2">
+        Supports MP4 (H.264/AAC) &middot; 100% client-side processing
+      </p>
+
+      {warning && (
+        <div className="mt-4 flex items-center gap-2 px-3 py-2 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-500 text-xs max-w-md text-center">
+          <AlertTriangle size={14} className="shrink-0" />
+          <span>{warning}</span>
+        </div>
+      )}
+
       <input
+        ref={inputRef}
         id="file-input"
         type="file"
         accept="video/mp4,video/*"
+        multiple
         className="hidden"
         onChange={handleFileInput}
       />
