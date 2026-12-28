@@ -64,6 +64,12 @@ function computeDynamicDuckGain(
   if (!audioOverlay.ducking) return 1;
   if (!clip || clip.waveform.length === 0 || clip.duration <= 0) return 1;
 
+  // Respect per-clip mute & volume before threshold detection to match FFmpeg sidechaincompress
+  const clipGain = clip.adjustments.muted
+    ? 0
+    : Math.max(0, Math.min(1, clip.adjustments.volume));
+  if (clipGain <= 0) return 1;
+
   const idx = Math.min(
     clip.waveform.length - 1,
     Math.max(0, Math.floor((localTime / clip.duration) * clip.waveform.length))
@@ -71,7 +77,7 @@ function computeDynamicDuckGain(
   const prev = clip.waveform[Math.max(0, idx - 1)] ?? 0;
   const curr = clip.waveform[idx] ?? 0;
   const next = clip.waveform[Math.min(clip.waveform.length - 1, idx + 1)] ?? 0;
-  const level = (prev + curr * 2 + next) / 4;
+  const level = ((prev + curr * 2 + next) / 4) * clipGain;
 
   const THRESHOLD = 0.05;
   if (level <= THRESHOLD) return 1;
@@ -146,16 +152,15 @@ export default function VideoPreview({
   } | null>(null);
 
   const activeClipUrl = activeClipOffset?.clip.url ?? null;
+  const isQuarterTurn = activeAdj.rotation === 90 || activeAdj.rotation === 270;
 
-  // Compute rendered video rectangle inside container (accounting for rotation & aspect-ratio crop)
   const videoRect = useMemo(() => {
     const cw = containerSize.width;
     const ch = containerSize.height;
     if (cw <= 0 || ch <= 0) return null;
     const rawW = activeClipOffset?.clip.width || 16;
     const rawH = activeClipOffset?.clip.height || 9;
-    const swapped = activeAdj.rotation === 90 || activeAdj.rotation === 270;
-    let videoAspect = swapped ? rawH / rawW : rawW / rawH;
+    let videoAspect = isQuarterTurn ? rawH / rawW : rawW / rawH;
     if (activeAdj.aspectRatio === "16:9") videoAspect = 16 / 9;
     else if (activeAdj.aspectRatio === "9:16") videoAspect = 9 / 16;
     else if (activeAdj.aspectRatio === "1:1") videoAspect = 1;
@@ -167,17 +172,19 @@ export default function VideoPreview({
     return { width: ch * videoAspect, height: ch };
   }, [
     activeAdj.aspectRatio,
-    activeAdj.rotation,
     activeClipOffset?.clip.height,
     activeClipOffset?.clip.width,
     containerSize.height,
     containerSize.width,
+    isQuarterTurn,
   ]);
 
+  // Speed-weighted global kept ranges shared across fades, audio sync, and segment skipping
   const keptGlobalRanges = useMemo(() => {
     const ranges: {
       start: number;
       end: number;
+      speed: number;
       clipIndex: number;
       clipStart: number;
     }[] = [];
@@ -187,11 +194,13 @@ export default function VideoPreview({
         info.clip.cuts,
         info.clip.removedSegments
       );
+      const speed = Math.max(0.5, Math.min(2, info.clip.adjustments.speed));
       for (const seg of segs) {
         if (seg.kept) {
           ranges.push({
             start: info.globalStart + seg.start,
             end: info.globalStart + seg.end,
+            speed,
             clipIndex,
             clipStart: info.globalStart,
           });
@@ -202,7 +211,11 @@ export default function VideoPreview({
   }, [clipOffsets]);
 
   const totalKeptDuration = useMemo(
-    () => keptGlobalRanges.reduce((acc, r) => acc + (r.end - r.start), 0),
+    () =>
+      keptGlobalRanges.reduce(
+        (acc, r) => acc + (r.end - r.start) / r.speed,
+        0
+      ),
     [keptGlobalRanges]
   );
 
@@ -211,7 +224,6 @@ export default function VideoPreview({
     [currentTime, keptGlobalRanges]
   );
 
-  // Sync playbackRate, clip volume/mute, fade envelopes, source-driven ducking, and audio overlay timing
   const syncAudioState = useCallback(
     (
       globalTime: number,
@@ -233,7 +245,9 @@ export default function VideoPreview({
         if (Math.abs(video.playbackRate - targetAdj.speed) > 0.01) {
           video.playbackRate = targetAdj.speed;
         }
-        const clipVol = targetAdj.muted ? 0 : Math.min(1, targetAdj.volume);
+        const clipVol = targetAdj.muted
+          ? 0
+          : Math.max(0, Math.min(1, targetAdj.volume));
         video.volume = muted ? 0 : Math.max(0, Math.min(1, clipVol * fadeGain));
       }
 
@@ -261,10 +275,7 @@ export default function VideoPreview({
 
       audio.volume = muted
         ? 0
-        : Math.max(
-            0,
-            Math.min(1, audioOverlay.volume * duckGain * fadeGain)
-          );
+        : Math.max(0, Math.min(1, audioOverlay.volume * duckGain * fadeGain));
 
       const keptAudioStart = mapGlobalTimeToKeptTime(
         audioStart,
@@ -599,12 +610,13 @@ export default function VideoPreview({
     "bottom-right": "bottom-[4%] right-[4%]",
   };
 
-  // Build CSS transform for live rotation & flip preview
+  // CSS transforms apply right-to-left: put flips BEFORE rotate so rotation happens first,
+  // matching FFmpeg's transpose -> hflip/vflip order.
   const videoTransform = useMemo(() => {
     const parts: string[] = [];
-    if (activeAdj.rotation !== 0) parts.push(`rotate(${activeAdj.rotation}deg)`);
     if (activeAdj.flipH) parts.push("scaleX(-1)");
     if (activeAdj.flipV) parts.push("scaleY(-1)");
+    if (activeAdj.rotation !== 0) parts.push(`rotate(${activeAdj.rotation}deg)`);
     return parts.length > 0 ? parts.join(" ") : undefined;
   }, [activeAdj.flipH, activeAdj.flipV, activeAdj.rotation]);
 
@@ -618,6 +630,21 @@ export default function VideoPreview({
 
   const renderedHeight = videoRect?.height ?? 360;
   const isCropped = activeAdj.aspectRatio !== "original";
+
+  // For 90°/270° rotation, swap pre-transform width/height and disable flex shrink/max-width
+  // so the rotated frame fills videoRect edge-to-edge just like FFmpeg transpose.
+  const videoInlineStyle: React.CSSProperties = {
+    opacity: videoFadeOpacity,
+    transform: videoTransform,
+    ...(isQuarterTurn && videoRect
+      ? {
+          width: `${videoRect.height}px`,
+          height: `${videoRect.width}px`,
+          maxWidth: "none",
+          maxHeight: "none",
+        }
+      : {}),
+  };
 
   return (
     <div className="flex-1 flex flex-col bg-surface rounded-lg border border-border overflow-hidden min-h-0">
@@ -636,10 +663,10 @@ export default function VideoPreview({
           <video
             ref={videoRef}
             src={activeClipUrl}
-            className={`w-full h-full transition-opacity duration-75 ${
-              isCropped ? "object-cover" : "object-contain"
-            }`}
-            style={{ opacity: videoFadeOpacity, transform: videoTransform }}
+            className={`transition-opacity duration-75 ${
+              isQuarterTurn ? "shrink-0" : "w-full h-full"
+            } ${isCropped ? "object-cover" : "object-contain"}`}
+            style={videoInlineStyle}
             onTimeUpdate={handleTimeUpdate}
             onLoadedData={handleLoadedData}
             onEnded={handleEnded}

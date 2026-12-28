@@ -112,6 +112,8 @@ export interface ClipExportSegment {
 export interface TimeInterval {
   start: number;
   end: number;
+  /** Playback speed for this kept segment (defaults to 1) */
+  speed?: number;
 }
 
 export const LARGE_FILE_THRESHOLD_BYTES = 500 * 1024 * 1024; // 500 MB
@@ -293,7 +295,7 @@ export function needsReencodeForExport(
 }
 
 /**
- * Maps a point on the untrimmed global timeline to cumulative kept playback time.
+ * Maps a point on the untrimmed global timeline to cumulative speed-weighted kept playback time.
  */
 export function mapGlobalTimeToKeptTime(
   globalTime: number,
@@ -301,20 +303,21 @@ export function mapGlobalTimeToKeptTime(
 ): number {
   let keptCursor = 0;
   for (const range of keptGlobalRanges) {
+    const speed = Math.max(0.5, Math.min(2, range.speed ?? 1));
     if (globalTime <= range.start) {
       return keptCursor;
     }
     if (globalTime < range.end) {
-      return keptCursor + (globalTime - range.start);
+      return keptCursor + (globalTime - range.start) / speed;
     }
-    keptCursor += range.end - range.start;
+    keptCursor += (range.end - range.start) / speed;
   }
   return keptCursor;
 }
 
 /**
  * Maps an interval [start, end] on the untrimmed global timeline onto one or more
- * contiguous intervals on the concatenated kept output timeline.
+ * contiguous speed-weighted intervals on the concatenated kept output timeline.
  */
 export function mapIntervalToKeptIntervals(
   start: number,
@@ -325,11 +328,12 @@ export function mapIntervalToKeptIntervals(
   let keptCursor = 0;
 
   for (const range of keptGlobalRanges) {
+    const speed = Math.max(0.5, Math.min(2, range.speed ?? 1));
     const overlapStart = Math.max(start, range.start);
     const overlapEnd = Math.min(end, range.end);
     if (overlapEnd > overlapStart + 0.0005) {
-      const outStart = keptCursor + (overlapStart - range.start);
-      const outEnd = keptCursor + (overlapEnd - range.start);
+      const outStart = keptCursor + (overlapStart - range.start) / speed;
+      const outEnd = keptCursor + (overlapEnd - range.start) / speed;
       const prev = mapped[mapped.length - 1];
       if (prev && Math.abs(prev.end - outStart) < 0.001) {
         prev.end = outEnd;
@@ -337,7 +341,7 @@ export function mapIntervalToKeptIntervals(
         mapped.push({ start: outStart, end: outEnd });
       }
     }
-    keptCursor += range.end - range.start;
+    keptCursor += (range.end - range.start) / speed;
   }
 
   return mapped;

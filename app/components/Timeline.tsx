@@ -30,21 +30,28 @@ interface TimelineProps {
   onSelectClip: (clipId: string) => void;
   totalDuration: number;
   currentTime: number;
+  onBeginTransaction: () => void;
   onUpdateClipCuts: (
     clipId: string,
     cuts: number[],
-    removedSegments: number[]
+    removedSegments: number[],
+    commit?: boolean
   ) => void;
   onMoveClip: (clipId: string, direction: -1 | 1) => void;
   onRemoveClip: (clipId: string) => void;
   onSeek: (globalTime: number) => void;
   audioOverlay: AudioOverlay | null;
-  onAudioOverlayTimingChange: (startTime: number, endTime: number | null) => void;
+  onAudioOverlayTimingChange: (
+    startTime: number,
+    endTime: number | null,
+    commit?: boolean
+  ) => void;
   textOverlays: TextOverlay[];
   onTextOverlayTimingChange: (
     id: string,
     startTime: number,
-    endTime: number
+    endTime: number,
+    commit?: boolean
   ) => void;
 }
 
@@ -79,6 +86,7 @@ export default function Timeline({
   onSelectClip,
   totalDuration,
   currentTime,
+  onBeginTransaction,
   onUpdateClipCuts,
   onMoveClip,
   onRemoveClip,
@@ -402,7 +410,7 @@ export default function Timeline({
             : clip.cuts[idx + 1] - 0.1;
         const newCuts = [...clip.cuts];
         newCuts[idx] = clamp(localTime, minTime, maxTime);
-        onUpdateClipCuts(clip.id, newCuts, clip.removedSegments);
+        onUpdateClipCuts(clip.id, newCuts, clip.removedSegments, false);
       } else if (dragging.type === "caption") {
         const dt = getDeltaTimeFromPx(e.clientX - dragging.originX);
         const minLen = 0.2;
@@ -846,6 +854,7 @@ export default function Timeline({
                         onMouseDown={(e) => {
                           e.preventDefault();
                           e.stopPropagation();
+                          onBeginTransaction();
                           setDragging({
                             type: "cut",
                             clipId: clip.id,
@@ -930,6 +939,7 @@ export default function Timeline({
                     onMouseDown={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
+                      onBeginTransaction();
                       setDragging({
                         type: "caption",
                         id: cap.id,
@@ -950,6 +960,7 @@ export default function Timeline({
                       onMouseDown={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
+                        onBeginTransaction();
                         setDragging({
                           type: "caption",
                           id: cap.id,
@@ -969,6 +980,7 @@ export default function Timeline({
                       onMouseDown={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
+                        onBeginTransaction();
                         setDragging({
                           type: "caption",
                           id: cap.id,
@@ -985,19 +997,26 @@ export default function Timeline({
             </div>
           )}
 
-          {/* Interactive Secondary Track: Audio Overlay (drag to offset, edges to trim) */}
+          {/* Interactive Secondary Track: Audio Overlay (drag or keyboard arrows to offset/trim) */}
           {audioOverlay && (
             <div className="relative h-7 bg-surface-alt/70 rounded overflow-hidden border border-border/60">
               <div
-                className="absolute top-0.5 bottom-0.5 bg-amber-500/20 border border-amber-500/50 rounded flex items-center cursor-grab active:cursor-grabbing hover:bg-amber-500/30"
+                tabIndex={0}
+                role="slider"
+                aria-label={`Background audio timing: ${audioOverlay.name}`}
+                aria-valuemin={0}
+                aria-valuemax={Number(totalDuration.toFixed(2))}
+                aria-valuenow={Number(audioStart.toFixed(2))}
+                className="absolute top-0.5 bottom-0.5 bg-amber-500/20 border border-amber-500/50 rounded flex items-center cursor-grab active:cursor-grabbing hover:bg-amber-500/30 focus:outline-none focus:ring-1 focus:ring-amber-400"
                 style={{
                   left: `${pct(audioStart)}%`,
                   width: `${Math.max(2, pct(Math.max(0.3, audioEnd - audioStart)))}%`,
                 }}
-                title={`Drag to offset or trim audio (${formatTimeMs(audioStart)} → ${formatTimeMs(audioEnd)})`}
+                title={`Drag or use arrow keys to offset audio (${formatTimeMs(audioStart)} → ${formatTimeMs(audioEnd)})`}
                 onMouseDown={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
+                  onBeginTransaction();
                   setDragging({
                     type: "audio",
                     edge: "move",
@@ -1006,12 +1025,40 @@ export default function Timeline({
                     origEnd: audioEnd,
                   });
                 }}
+                onKeyDown={(e) => {
+                  if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const step = e.shiftKey ? 1 : 0.25;
+                  const dir = e.key === "ArrowRight" ? 1 : -1;
+                  const spanLen = audioEnd - audioStart;
+                  const nextStart = clamp(
+                    audioStart + dir * step,
+                    0,
+                    Math.max(0, totalDuration - spanLen)
+                  );
+                  const nextEnd = nextStart + spanLen;
+                  onAudioOverlayTimingChange(
+                    Number(nextStart.toFixed(2)),
+                    nextEnd >= totalDuration - 0.05
+                      ? null
+                      : Number(nextEnd.toFixed(2)),
+                    true
+                  );
+                }}
               >
                 <div
-                  className="w-1.5 h-full cursor-ew-resize bg-amber-500/60 hover:bg-amber-400 rounded-l shrink-0"
+                  tabIndex={0}
+                  role="slider"
+                  aria-label="Background audio start time"
+                  aria-valuemin={0}
+                  aria-valuemax={Number(Math.max(0, audioEnd - 0.3).toFixed(2))}
+                  aria-valuenow={Number(audioStart.toFixed(2))}
+                  className="w-1.5 h-full cursor-ew-resize bg-amber-500/60 hover:bg-amber-400 focus:bg-amber-300 focus:outline-none rounded-l shrink-0"
                   onMouseDown={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
+                    onBeginTransaction();
                     setDragging({
                       type: "audio",
                       edge: "start",
@@ -1019,6 +1066,23 @@ export default function Timeline({
                       origStart: audioStart,
                       origEnd: audioEnd,
                     });
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const step = e.shiftKey ? 1 : 0.25;
+                    const dir = e.key === "ArrowRight" ? 1 : -1;
+                    const nextStart = clamp(
+                      audioStart + dir * step,
+                      0,
+                      Math.max(0, audioEnd - 0.3)
+                    );
+                    onAudioOverlayTimingChange(
+                      Number(nextStart.toFixed(2)),
+                      audioEnd >= totalDuration - 0.05 ? null : audioEnd,
+                      true
+                    );
                   }}
                 />
                 <div className="flex items-center gap-1.5 px-1.5 text-[10px] text-amber-500 flex-1 min-w-0 pointer-events-none">
@@ -1032,10 +1096,17 @@ export default function Timeline({
                   </span>
                 </div>
                 <div
-                  className="w-1.5 h-full cursor-ew-resize bg-amber-500/60 hover:bg-amber-400 rounded-r shrink-0"
+                  tabIndex={0}
+                  role="slider"
+                  aria-label="Background audio end time"
+                  aria-valuemin={Number((audioStart + 0.3).toFixed(2))}
+                  aria-valuemax={Number(totalDuration.toFixed(2))}
+                  aria-valuenow={Number(audioEnd.toFixed(2))}
+                  className="w-1.5 h-full cursor-ew-resize bg-amber-500/60 hover:bg-amber-400 focus:bg-amber-300 focus:outline-none rounded-r shrink-0"
                   onMouseDown={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
+                    onBeginTransaction();
                     setDragging({
                       type: "audio",
                       edge: "end",
@@ -1043,6 +1114,25 @@ export default function Timeline({
                       origStart: audioStart,
                       origEnd: audioEnd,
                     });
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const step = e.shiftKey ? 1 : 0.25;
+                    const dir = e.key === "ArrowRight" ? 1 : -1;
+                    const nextEnd = clamp(
+                      audioEnd + dir * step,
+                      audioStart + 0.3,
+                      totalDuration
+                    );
+                    onAudioOverlayTimingChange(
+                      audioStart,
+                      nextEnd >= totalDuration - 0.05
+                        ? null
+                        : Number(nextEnd.toFixed(2)),
+                      true
+                    );
                   }}
                 />
               </div>

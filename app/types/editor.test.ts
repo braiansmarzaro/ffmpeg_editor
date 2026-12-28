@@ -67,6 +67,15 @@ describe("kept-time mapping", () => {
       { start: 1, end: 3 },
     ]);
   });
+
+  it("accounts for per-clip playback speed in kept-time mapping", () => {
+    const fastRanges = [{ start: 0, end: 10, speed: 2 }];
+    expect(mapGlobalTimeToKeptTime(6, fastRanges)).toBe(3);
+    expect(mapGlobalTimeToKeptTime(10, fastRanges)).toBe(5);
+    expect(mapIntervalToKeptIntervals(6, 8, fastRanges)).toEqual([
+      { start: 3, end: 4 },
+    ]);
+  });
 });
 
 describe("export helpers", () => {

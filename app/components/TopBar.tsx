@@ -115,28 +115,31 @@ export default function TopBar({
             }}
           />
 
+          {(hasVideo || canUndo || canRedo) && (
+            <div className="flex items-center gap-0.5 mr-1 border-r border-border pr-2">
+              <button
+                onClick={onUndo}
+                disabled={!canUndo || busy}
+                className="p-1.5 rounded-lg hover:bg-surface-alt disabled:opacity-35 transition-colors"
+                title="Undo (Ctrl+Z)"
+                aria-label="Undo"
+              >
+                <Undo2 size={15} />
+              </button>
+              <button
+                onClick={onRedo}
+                disabled={!canRedo || busy}
+                className="p-1.5 rounded-lg hover:bg-surface-alt disabled:opacity-35 transition-colors"
+                title="Redo (Ctrl+Y or Ctrl+Shift+Z)"
+                aria-label="Redo"
+              >
+                <Redo2 size={15} />
+              </button>
+            </div>
+          )}
+
           {hasVideo && (
             <>
-              <div className="flex items-center gap-0.5 mr-1 border-r border-border pr-2">
-                <button
-                  onClick={onUndo}
-                  disabled={!canUndo || busy}
-                  className="p-1.5 rounded-lg hover:bg-surface-alt disabled:opacity-35 transition-colors"
-                  title="Undo (Ctrl+Z)"
-                  aria-label="Undo"
-                >
-                  <Undo2 size={15} />
-                </button>
-                <button
-                  onClick={onRedo}
-                  disabled={!canRedo || busy}
-                  className="p-1.5 rounded-lg hover:bg-surface-alt disabled:opacity-35 transition-colors"
-                  title="Redo (Ctrl+Y or Ctrl+Shift+Z)"
-                  aria-label="Redo"
-                >
-                  <Redo2 size={15} />
-                </button>
-              </div>
 
               <button
                 onClick={() => addInputRef.current?.click()}

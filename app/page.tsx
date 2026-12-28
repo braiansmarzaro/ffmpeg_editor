@@ -58,6 +58,22 @@ const INITIAL_SNAPSHOT: EditorSnapshot = {
   exportPreset: DEFAULT_EXPORT_PRESET,
 };
 
+function collectSnapshotUrls(snap: EditorSnapshot, out: Set<string>) {
+  for (const clip of snap.clips) {
+    if (clip.url) out.add(clip.url);
+  }
+  if (snap.audioOverlay?.url) out.add(snap.audioOverlay.url);
+  if (snap.watermark.imageUrl) out.add(snap.watermark.imageUrl);
+}
+
+function collectHistoryUrls(h: HistoryState<EditorSnapshot>): Set<string> {
+  const urls = new Set<string>();
+  for (const s of h.past) collectSnapshotUrls(s, urls);
+  collectSnapshotUrls(h.present, urls);
+  for (const s of h.future) collectSnapshotUrls(s, urls);
+  return urls;
+}
+
 export default function Home() {
   const {
     loaded,
@@ -91,6 +107,36 @@ export default function Home() {
 
   const seekFnRef = useRef<((globalTime: number) => void) | null>(null);
   const projectGenRef = useRef(0);
+  // Track all blob URLs created across clips, audio overlays, and watermark logos
+  const ownedUrlsRef = useRef<Set<string>>(new Set());
+
+  // History-aware blob URL garbage collection: revoke only URLs unreferenced by past, present, and future
+  useEffect(() => {
+    const referenced = collectHistoryUrls(history);
+    // Register any newly introduced blob URLs (e.g. from audioOverlay or watermark uploads)
+    for (const url of referenced) {
+      if (url.startsWith("blob:")) {
+        ownedUrlsRef.current.add(url);
+      }
+    }
+    for (const url of Array.from(ownedUrlsRef.current)) {
+      if (!referenced.has(url)) {
+        URL.revokeObjectURL(url);
+        ownedUrlsRef.current.delete(url);
+      }
+    }
+  }, [history]);
+
+  // Revoke all remaining owned blob URLs on unmount
+  useEffect(() => {
+    const owned = ownedUrlsRef.current;
+    return () => {
+      for (const url of owned) {
+        URL.revokeObjectURL(url);
+      }
+      owned.clear();
+    };
+  }, []);
 
   const registerSeek = useCallback((fn: (globalTime: number) => void) => {
     seekFnRef.current = fn;
@@ -112,12 +158,39 @@ export default function Home() {
     []
   );
 
-  // Update present state without creating an undo entry (used for background thumbnail/waveform enrichment)
+  // Start an atomic drag transaction: record pre-drag snapshot once and clear redo branch
+  const handleBeginTransaction = useCallback(() => {
+    setHistory((prev) => pushHistory(prev, prev.present));
+  }, []);
+
+  // Update present state without pushing a new history entry (used during active drag gestures)
   const updatePresentSilently = useCallback(
     (updater: (prev: EditorSnapshot) => EditorSnapshot) => {
       setHistory((prev) => ({
         ...prev,
         present: updater(prev.present),
+      }));
+    },
+    []
+  );
+
+  // Propagate async thumbnail/waveform analysis across past, present, and future snapshots
+  // so undoing/redoing never restores empty analysis arrays.
+  const enrichClipAcrossHistory = useCallback(
+    (clipId: string, patch: Partial<Pick<Clip, "thumbnails" | "waveform">>) => {
+      const applyToSnap = (snap: EditorSnapshot): EditorSnapshot => {
+        if (!snap.clips.some((c) => c.id === clipId)) return snap;
+        return {
+          ...snap,
+          clips: snap.clips.map((c) =>
+            c.id === clipId ? { ...c, ...patch } : c
+          ),
+        };
+      };
+      setHistory((prev) => ({
+        past: prev.past.map(applyToSnap),
+        present: applyToSnap(prev.present),
+        future: prev.future.map(applyToSnap),
       }));
     },
     []
@@ -210,20 +283,13 @@ export default function Home() {
       }
 
       if (replaceExisting) {
-        setHistory((prev) => {
-          // Revoke object URLs from previous project's clips & overlays
-          prev.present.clips.forEach((c) => URL.revokeObjectURL(c.url));
-          if (prev.present.audioOverlay?.url) {
-            URL.revokeObjectURL(prev.present.audioOverlay.url);
-          }
-          if (prev.present.watermark.imageUrl) {
-            URL.revokeObjectURL(prev.present.watermark.imageUrl);
-          }
-          return createHistory({
+        // History-aware URL cleanup effect automatically revokes all URLs from replaced past/present/future
+        setHistory(
+          createHistory({
             ...INITIAL_SNAPSHOT,
             clips: createdClips,
-          });
-        });
+          })
+        );
         setCurrentTime(0);
         setActiveClipId(createdClips[0]?.id ?? null);
         if (createdClips[0]) {
@@ -241,25 +307,15 @@ export default function Home() {
       for (const clip of createdClips) {
         extractThumbnails(clip.url, clip.duration, 10).then((thumbs) => {
           if (projectGenRef.current !== myGen || thumbs.length === 0) return;
-          updatePresentSilently((prev) => ({
-            ...prev,
-            clips: prev.clips.map((c) =>
-              c.id === clip.id ? { ...c, thumbnails: thumbs } : c
-            ),
-          }));
+          enrichClipAcrossHistory(clip.id, { thumbnails: thumbs });
         });
         extractWaveform(clip.file, 80).then((waveform) => {
           if (projectGenRef.current !== myGen || waveform.length === 0) return;
-          updatePresentSilently((prev) => ({
-            ...prev,
-            clips: prev.clips.map((c) =>
-              c.id === clip.id ? { ...c, waveform } : c
-            ),
-          }));
+          enrichClipAcrossHistory(clip.id, { waveform });
         });
       }
     },
-    [commitEdit, updatePresentSilently]
+    [commitEdit, enrichClipAcrossHistory]
   );
 
   const handleDropZoneSelect = useCallback(
@@ -284,15 +340,25 @@ export default function Home() {
   );
 
   const handleUpdateClipCuts = useCallback(
-    (clipId: string, cuts: number[], removedSegments: number[]) => {
-      commitEdit((prev) => ({
+    (
+      clipId: string,
+      cuts: number[],
+      removedSegments: number[],
+      commit = true
+    ) => {
+      const updater = (prev: EditorSnapshot): EditorSnapshot => ({
         ...prev,
         clips: prev.clips.map((c) =>
           c.id === clipId ? { ...c, cuts, removedSegments } : c
         ),
-      }));
+      });
+      if (commit) {
+        commitEdit(updater);
+      } else {
+        updatePresentSilently(updater);
+      }
     },
-    [commitEdit]
+    [commitEdit, updatePresentSilently]
   );
 
   const handleClipAdjustmentsChange = useCallback(
@@ -349,17 +415,21 @@ export default function Home() {
   );
 
   const handleAudioOverlayTimingChange = useCallback(
-    (startTime: number, endTime: number | null) => {
-      updatePresentSilently((prev) =>
+    (startTime: number, endTime: number | null, commit = false) => {
+      const updater = (prev: EditorSnapshot): EditorSnapshot =>
         prev.audioOverlay
           ? {
               ...prev,
               audioOverlay: { ...prev.audioOverlay, startTime, endTime },
             }
-          : prev
-      );
+          : prev;
+      if (commit) {
+        commitEdit(updater);
+      } else {
+        updatePresentSilently(updater);
+      }
     },
-    [updatePresentSilently]
+    [commitEdit, updatePresentSilently]
   );
 
   const handleTextOverlaysChange = useCallback(
@@ -370,15 +440,20 @@ export default function Home() {
   );
 
   const handleTextOverlayTimingChange = useCallback(
-    (id: string, startTime: number, endTime: number) => {
-      updatePresentSilently((prev) => ({
+    (id: string, startTime: number, endTime: number, commit = false) => {
+      const updater = (prev: EditorSnapshot): EditorSnapshot => ({
         ...prev,
         textOverlays: prev.textOverlays.map((c) =>
           c.id === id ? { ...c, startTime, endTime } : c
         ),
-      }));
+      });
+      if (commit) {
+        commitEdit(updater);
+      } else {
+        updatePresentSilently(updater);
+      }
     },
-    [updatePresentSilently]
+    [commitEdit, updatePresentSilently]
   );
 
   const handleWatermarkChange = useCallback(
@@ -566,6 +641,7 @@ export default function Home() {
         onSelectClip={setActiveClipId}
         totalDuration={totalDuration}
         currentTime={currentTime}
+        onBeginTransaction={handleBeginTransaction}
         onUpdateClipCuts={handleUpdateClipCuts}
         onMoveClip={handleMoveClip}
         onRemoveClip={handleRemoveClip}

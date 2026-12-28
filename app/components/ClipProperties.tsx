@@ -113,7 +113,6 @@ export default function ClipProperties({
   const handleAudioFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (audioOverlay?.url) URL.revokeObjectURL(audioOverlay.url);
     onAudioOverlayChange({
       file,
       name: file.name,
@@ -130,7 +129,6 @@ export default function ClipProperties({
   const handleWatermarkImage = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (watermark.imageUrl) URL.revokeObjectURL(watermark.imageUrl);
     onWatermarkChange({
       ...watermark,
       enabled: true,
@@ -367,10 +365,10 @@ export default function ClipProperties({
                     <input
                       type="range"
                       min={0}
-                      max={2}
+                      max={1}
                       step={0.05}
                       disabled={adj.muted}
-                      value={adj.volume}
+                      value={Math.min(1, adj.volume)}
                       onChange={(e) =>
                         updateAdj({ volume: parseFloat(e.target.value) })
                       }
@@ -641,10 +639,7 @@ export default function ClipProperties({
                       {audioOverlay.name}
                     </span>
                     <button
-                      onClick={() => {
-                        URL.revokeObjectURL(audioOverlay.url);
-                        onAudioOverlayChange(null);
-                      }}
+                      onClick={() => onAudioOverlayChange(null)}
                       className="text-muted hover:text-danger p-0.5 transition-colors"
                       title="Remove background audio"
                     >
@@ -673,6 +668,58 @@ export default function ClipProperties({
                       }
                       className="w-full h-1 bg-border rounded-lg appearance-none cursor-pointer"
                     />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <label className="text-[10px] text-muted">
+                      Start (s)
+                      <input
+                        type="number"
+                        min={0}
+                        max={Math.max(0, (audioOverlay.endTime ?? totalDuration) - 0.3)}
+                        step={0.1}
+                        value={Number(audioOverlay.startTime.toFixed(2))}
+                        onChange={(e) => {
+                          const raw = parseFloat(e.target.value);
+                          const val = isFinite(raw) ? raw : 0;
+                          const maxStart = Math.max(
+                            0,
+                            (audioOverlay.endTime ?? totalDuration) - 0.3
+                          );
+                          onAudioOverlayChange({
+                            ...audioOverlay,
+                            startTime: Math.max(0, Math.min(maxStart, val)),
+                          });
+                        }}
+                        className="w-full mt-0.5 text-[11px] font-mono bg-surface border border-border rounded px-1.5 py-0.5"
+                      />
+                    </label>
+                    <label className="text-[10px] text-muted">
+                      End (s)
+                      <input
+                        type="number"
+                        min={audioOverlay.startTime + 0.3}
+                        max={totalDuration}
+                        step={0.1}
+                        value={Number(
+                          (audioOverlay.endTime ?? totalDuration).toFixed(2)
+                        )}
+                        onChange={(e) => {
+                          const raw = parseFloat(e.target.value);
+                          if (!isFinite(raw)) return;
+                          const clamped = Math.max(
+                            audioOverlay.startTime + 0.3,
+                            Math.min(totalDuration, raw)
+                          );
+                          onAudioOverlayChange({
+                            ...audioOverlay,
+                            endTime:
+                              clamped >= totalDuration - 0.05 ? null : clamped,
+                          });
+                        }}
+                        className="w-full mt-0.5 text-[11px] font-mono bg-surface border border-border rounded px-1.5 py-0.5"
+                      />
+                    </label>
                   </div>
 
                   <label className="flex items-center gap-1.5 text-[11px] text-muted cursor-pointer">
@@ -716,7 +763,7 @@ export default function ClipProperties({
                   )}
 
                   <p className="text-[10px] text-muted">
-                    Drag or trim the amber audio track on the timeline to offset
+                    Drag, trim, or use arrow keys on the amber track to offset
                     start/end.
                   </p>
                 </div>
@@ -912,16 +959,13 @@ export default function ClipProperties({
                     </button>
                     {watermark.imageFile && (
                       <button
-                        onClick={() => {
-                          if (watermark.imageUrl) {
-                            URL.revokeObjectURL(watermark.imageUrl);
-                          }
+                        onClick={() =>
                           onWatermarkChange({
                             ...watermark,
                             imageFile: null,
                             imageUrl: null,
-                          });
-                        }}
+                          })
+                        }
                         className="p-1 rounded text-muted hover:text-danger"
                         title="Remove logo image"
                       >
