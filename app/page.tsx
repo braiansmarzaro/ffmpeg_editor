@@ -54,6 +54,8 @@ export default function Home() {
     useState<WatermarkOverlay>(DEFAULT_WATERMARK);
 
   const seekFnRef = useRef<((globalTime: number) => void) | null>(null);
+  // Generation counter to discard stale async file ingestions when a newer replacement starts
+  const projectGenRef = useRef(0);
 
   const registerSeek = useCallback((fn: (globalTime: number) => void) => {
     seekFnRef.current = fn;
@@ -67,11 +69,29 @@ export default function Home() {
     }
   }, []);
 
+  const resetProjectEffects = useCallback(() => {
+    setTransitions(DEFAULT_TRANSITIONS);
+    setAudioOverlay((prev) => {
+      if (prev?.url) URL.revokeObjectURL(prev.url);
+      return null;
+    });
+    setTextOverlays([]);
+    setWatermark((prev) => {
+      if (prev.imageUrl) URL.revokeObjectURL(prev.imageUrl);
+      return DEFAULT_WATERMARK;
+    });
+  }, []);
+
   // Build Clip objects with metadata, then asynchronously enrich thumbnails & waveforms
   const ingestFiles = useCallback(
     async (files: File[], replaceExisting: boolean) => {
       const validFiles = files.filter((f) => f.type.startsWith("video/"));
       if (validFiles.length === 0) return;
+
+      if (replaceExisting) {
+        projectGenRef.current += 1;
+      }
+      const myGen = projectGenRef.current;
 
       const createdClips: Clip[] = [];
       for (const file of validFiles) {
@@ -82,6 +102,14 @@ export default function Home() {
         } catch {
           // Keep zero defaults if metadata fails
         }
+
+        // Discard and revoke immediately if a newer project replacement happened while awaiting
+        if (projectGenRef.current !== myGen) {
+          URL.revokeObjectURL(url);
+          createdClips.forEach((c) => URL.revokeObjectURL(c.url));
+          return;
+        }
+
         const id = `clip-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         createdClips.push({
           id,
@@ -98,7 +126,13 @@ export default function Home() {
         });
       }
 
+      if (projectGenRef.current !== myGen) {
+        createdClips.forEach((c) => URL.revokeObjectURL(c.url));
+        return;
+      }
+
       if (replaceExisting) {
+        resetProjectEffects();
         setClips((prev) => {
           prev.forEach((c) => URL.revokeObjectURL(c.url));
           return createdClips;
@@ -124,7 +158,7 @@ export default function Home() {
       // Extract thumbnails & audio waveforms in the background so UI stays instant
       for (const clip of createdClips) {
         extractThumbnails(clip.url, clip.duration, 10).then((thumbs) => {
-          if (thumbs.length === 0) return;
+          if (projectGenRef.current !== myGen || thumbs.length === 0) return;
           setClips((prev) =>
             prev.map((c) =>
               c.id === clip.id ? { ...c, thumbnails: thumbs } : c
@@ -132,14 +166,14 @@ export default function Home() {
           );
         });
         extractWaveform(clip.file, 80).then((waveform) => {
-          if (waveform.length === 0) return;
+          if (projectGenRef.current !== myGen || waveform.length === 0) return;
           setClips((prev) =>
             prev.map((c) => (c.id === clip.id ? { ...c, waveform } : c))
           );
         });
       }
     },
-    []
+    [resetProjectEffects]
   );
 
   const handleDropZoneSelect = useCallback(
@@ -186,16 +220,18 @@ export default function Home() {
     });
   }, []);
 
-  const handleRemoveClip = useCallback((clipId: string) => {
-    setClips((prev) => {
-      const target = prev.find((c) => c.id === clipId);
-      if (target) URL.revokeObjectURL(target.url);
-      const next = prev.filter((c) => c.id !== clipId);
-      return next;
-    });
-    setActiveClipId((prev) => (prev === clipId ? null : prev));
-    setCurrentTime(0);
-  }, []);
+  const handleRemoveClip = useCallback(
+    (clipId: string) => {
+      setClips((prev) => {
+        const target = prev.find((c) => c.id === clipId);
+        if (target) URL.revokeObjectURL(target.url);
+        return prev.filter((c) => c.id !== clipId);
+      });
+      setActiveClipId((prev) => (prev === clipId ? null : prev));
+      handleSeek(0);
+    },
+    [handleSeek]
+  );
 
   const totalDuration = useMemo(
     () => clips.reduce((acc, c) => acc + c.duration, 0),
@@ -220,13 +256,21 @@ export default function Home() {
 
   const keptExportSegments: ClipExportSegment[] = useMemo(() => {
     const result: ClipExportSegment[] = [];
+    let globalCursor = 0;
     for (const clip of clips) {
       const segs = getSegments(clip.duration, clip.cuts, clip.removedSegments);
       for (const s of segs) {
         if (s.kept) {
-          result.push({ clip, start: s.start, end: s.end });
+          result.push({
+            clip,
+            start: s.start,
+            end: s.end,
+            globalStart: globalCursor + s.start,
+            globalEnd: globalCursor + s.end,
+          });
         }
       }
+      globalCursor += clip.duration;
     }
     return result;
   }, [clips]);
@@ -237,8 +281,7 @@ export default function Home() {
   );
 
   const outputDuration = useMemo(
-    () =>
-      keptExportSegments.reduce((acc, s) => acc + (s.end - s.start), 0),
+    () => keptExportSegments.reduce((acc, s) => acc + (s.end - s.start), 0),
     [keptExportSegments]
   );
 

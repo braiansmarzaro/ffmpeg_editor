@@ -184,6 +184,12 @@ export default function Timeline({
     // Apply exact range trim across the span containing startVal
     const span = findSpanAtTime(startVal);
     if (!span) return;
+    if (endVal > span.globalEnd + 0.0005) {
+      setPrecisionError("Range must stay within a single clip");
+      return;
+    }
+
+    const EPS = 0.0005;
     const localStart = clamp(startVal - span.globalStart, 0, span.clip.duration);
     const localEnd = clamp(endVal - span.globalStart, 0, span.clip.duration);
     if (localEnd - localStart < 0.1) {
@@ -193,11 +199,11 @@ export default function Timeline({
 
     const newCuts: number[] = [];
     const newRemoved: number[] = [];
-    if (localStart > 0.05) {
+    if (localStart > EPS) {
       newCuts.push(localStart);
       newRemoved.push(0);
     }
-    if (localEnd < span.clip.duration - 0.05) {
+    if (localEnd < span.clip.duration - EPS) {
       newCuts.push(localEnd);
       newRemoved.push(newCuts.length);
     }

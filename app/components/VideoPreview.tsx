@@ -4,6 +4,7 @@ import { useRef, useEffect, useCallback, useState, useMemo } from "react";
 import { Play, Pause, SkipBack, Volume2, VolumeX } from "lucide-react";
 import {
   getSegments,
+  mapGlobalTimeToKeptTime,
   type AudioOverlay,
   type Clip,
   type TextOverlay,
@@ -29,6 +30,58 @@ interface ClipOffset {
   globalEnd: number;
 }
 
+function computeAudioFadeGain(
+  keptTime: number,
+  totalKeptDuration: number,
+  transitions: TransitionSettings
+): number {
+  let gain = 1;
+  if (
+    transitions.audioFadeIn &&
+    transitions.fadeInDuration > 0 &&
+    keptTime < transitions.fadeInDuration
+  ) {
+    gain = Math.min(gain, Math.max(0, keptTime / transitions.fadeInDuration));
+  }
+  if (
+    transitions.audioFadeOut &&
+    transitions.fadeOutDuration > 0 &&
+    totalKeptDuration > 0 &&
+    keptTime > totalKeptDuration - transitions.fadeOutDuration
+  ) {
+    const remaining = Math.max(0, totalKeptDuration - keptTime);
+    gain = Math.min(gain, remaining / transitions.fadeOutDuration);
+  }
+  return Math.max(0, Math.min(1, gain));
+}
+
+function computeDynamicDuckGain(
+  clip: Clip | null,
+  localTime: number,
+  audioOverlay: AudioOverlay
+): number {
+  if (!audioOverlay.ducking) return 1;
+  if (!clip || clip.waveform.length === 0 || clip.duration <= 0) return 1;
+
+  const idx = Math.min(
+    clip.waveform.length - 1,
+    Math.max(0, Math.floor((localTime / clip.duration) * clip.waveform.length))
+  );
+  // Small local window average for smoother speech activity detection
+  const prev = clip.waveform[Math.max(0, idx - 1)] ?? 0;
+  const curr = clip.waveform[idx] ?? 0;
+  const next = clip.waveform[Math.min(clip.waveform.length - 1, idx + 1)] ?? 0;
+  const level = (prev + curr * 2 + next) / 4;
+
+  const THRESHOLD = 0.05; // Matches FFmpeg sidechaincompress threshold=0.05
+  if (level <= THRESHOLD) return 1;
+
+  const over = (level - THRESHOLD) / (1 - THRESHOLD);
+  const ratio = 1 + audioOverlay.duckAmount * 14;
+  const attenuation = 1 / (1 + over * (ratio - 1) * 0.5);
+  return Math.max(1 - audioOverlay.duckAmount * 0.85, Math.min(1, attenuation));
+}
+
 export default function VideoPreview({
   clips,
   currentTime,
@@ -40,10 +93,26 @@ export default function VideoPreview({
   textOverlays,
   watermark,
 }: VideoPreviewProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const bgAudioRef = useRef<HTMLAudioElement>(null);
   const [playing, setPlaying] = useState(false);
   const [muted, setMuted] = useState(false);
+  const [containerSize, setContainerSize] = useState({ width: 0, height: 0 });
+
+  // Track rendered container dimensions to size the overlay wrapper to the actual video rect
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const { width, height } = entry.contentRect;
+      setContainerSize({ width, height });
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   // Track which clip is loaded into the <video> element
   const clipOffsets: ClipOffset[] = useMemo(() => {
@@ -79,10 +148,34 @@ export default function VideoPreview({
 
   const activeClipUrl = activeClipOffset?.clip.url ?? null;
 
-  // Compute global kept intervals for segment-skipping during playback
+  // Compute rendered video rectangle inside container (matching object-contain)
+  const videoRect = useMemo(() => {
+    const cw = containerSize.width;
+    const ch = containerSize.height;
+    if (cw <= 0 || ch <= 0) return null;
+    const vw = activeClipOffset?.clip.width || 16;
+    const vh = activeClipOffset?.clip.height || 9;
+    const containerAspect = cw / ch;
+    const videoAspect = vw / vh;
+    if (videoAspect > containerAspect) {
+      return { width: cw, height: cw / videoAspect };
+    }
+    return { width: ch * videoAspect, height: ch };
+  }, [
+    activeClipOffset?.clip.height,
+    activeClipOffset?.clip.width,
+    containerSize.height,
+    containerSize.width,
+  ]);
+
+  // Compute global kept intervals for segment-skipping & kept-time mapping
   const keptGlobalRanges = useMemo(() => {
-    const ranges: { start: number; end: number; clipIndex: number; clipStart: number }[] =
-      [];
+    const ranges: {
+      start: number;
+      end: number;
+      clipIndex: number;
+      clipStart: number;
+    }[] = [];
     clipOffsets.forEach((info, clipIndex) => {
       const segs = getSegments(
         info.clip.duration,
@@ -103,20 +196,60 @@ export default function VideoPreview({
     return ranges;
   }, [clipOffsets]);
 
-  // Sync background audio overlay with video playback
-  const syncBgAudio = useCallback(
-    (globalTime: number, shouldPlay: boolean) => {
+  const totalKeptDuration = useMemo(
+    () => keptGlobalRanges.reduce((acc, r) => acc + (r.end - r.start), 0),
+    [keptGlobalRanges]
+  );
+
+  // Cumulative kept playback time (used for fade envelopes and background audio sync)
+  const keptCurrentTime = useMemo(
+    () => mapGlobalTimeToKeptTime(currentTime, keptGlobalRanges),
+    [currentTime, keptGlobalRanges]
+  );
+
+  // Sync video & background audio volumes (fade envelopes + source-driven ducking + kept-time sync)
+  const syncAudioState = useCallback(
+    (
+      globalTime: number,
+      shouldPlay: boolean,
+      clipOffsetOverride?: ClipOffset | null
+    ) => {
+      const keptTime = mapGlobalTimeToKeptTime(globalTime, keptGlobalRanges);
+      const fadeGain = computeAudioFadeGain(
+        keptTime,
+        totalKeptDuration,
+        transitions
+      );
+
+      // Original video volume: 1.0 * fadeGain (matches FFmpeg amix normalize=0)
+      const video = videoRef.current;
+      if (video) {
+        video.volume = muted ? 0 : fadeGain;
+      }
+
       const audio = bgAudioRef.current;
       if (!audio || !audioOverlay) return;
-      const bgVol = audioOverlay.ducking
-        ? Math.max(
-            0.05,
-            audioOverlay.volume * (1 - audioOverlay.duckAmount * 0.7)
-          )
-        : audioOverlay.volume;
-      audio.volume = muted ? 0 : bgVol;
+
+      const targetOffset = clipOffsetOverride ?? activeClipOffset;
+      const localTime = targetOffset
+        ? Math.max(0, globalTime - targetOffset.globalStart)
+        : 0;
+      const duckGain = computeDynamicDuckGain(
+        targetOffset?.clip ?? null,
+        localTime,
+        audioOverlay
+      );
+
+      audio.volume = muted
+        ? 0
+        : Math.max(
+            0,
+            Math.min(1, audioOverlay.volume * duckGain * fadeGain)
+          );
+
+      // Synchronize background music to cumulative kept playback time so skipping removed segments keeps music continuous
       if (audio.duration && isFinite(audio.duration) && audio.duration > 0) {
-        const target = globalTime % audio.duration;
+        const target = keptTime % audio.duration;
         if (Math.abs(audio.currentTime - target) > 0.35) {
           audio.currentTime = target;
         }
@@ -127,12 +260,63 @@ export default function VideoPreview({
         audio.pause();
       }
     },
-    [audioOverlay, muted]
+    [
+      activeClipOffset,
+      audioOverlay,
+      keptGlobalRanges,
+      muted,
+      totalKeptDuration,
+      transitions,
+    ]
   );
+
+  // Keep volumes in sync when transition/audioOverlay/mute settings change while paused or playing
+  useEffect(() => {
+    syncAudioState(currentTime, playing);
+  }, [currentTime, playing, syncAudioState]);
+
+  // Reconcile media element position & playback state when clips are reordered or removed
+  const clipListKey = clips.map((c) => c.id).join("|");
+  const prevClipListKeyRef = useRef(clipListKey);
+  const currentTimeRef = useRef(currentTime);
+  useEffect(() => {
+    currentTimeRef.current = currentTime;
+  }, [currentTime]);
+
+  useEffect(() => {
+    if (prevClipListKeyRef.current === clipListKey) return;
+    prevClipListKeyRef.current = clipListKey;
+
+    const video = videoRef.current;
+    if (!video || !activeClipOffset) return;
+
+    const clampedGlobal = Math.max(
+      0,
+      Math.min(currentTimeRef.current, totalDuration)
+    );
+    const expectedLocal = Math.max(
+      0,
+      Math.min(
+        clampedGlobal - activeClipOffset.globalStart,
+        activeClipOffset.clip.duration
+      )
+    );
+
+    if (video.readyState >= 1) {
+      if (Math.abs(video.currentTime - expectedLocal) > 0.05) {
+        video.currentTime = expectedLocal;
+      }
+    } else {
+      pendingSeekRef.current = {
+        localTime: expectedLocal,
+        autoPlay: !video.paused,
+      };
+    }
+  }, [activeClipOffset, clipListKey, totalDuration]);
 
   // Register global seek handler for parent / Timeline
   const seekGlobal = useCallback(
-    (targetGlobalTime: number) => {
+    (targetGlobalTime: number, autoPlayOverride?: boolean): boolean => {
       const clamped = Math.max(0, Math.min(targetGlobalTime, totalDuration));
       onTimeUpdate(clamped);
 
@@ -143,27 +327,37 @@ export default function VideoPreview({
             (clamped < info.globalEnd || i === clipOffsets.length - 1)
         ) ?? clipOffsets[0];
 
-      if (!targetInfo) return;
+      if (!targetInfo) return false;
       const localTime = Math.max(
         0,
         Math.min(clamped - targetInfo.globalStart, targetInfo.clip.duration)
       );
 
       const video = videoRef.current;
-      if (!video) return;
+      if (!video) return false;
 
-      if (activeClipOffset && targetInfo.clip.id === activeClipOffset.clip.id) {
+      const shouldAutoPlay =
+        autoPlayOverride !== undefined ? autoPlayOverride : !video.paused;
+
+      const sameClip =
+        activeClipOffset !== null &&
+        targetInfo.clip.id === activeClipOffset.clip.id;
+
+      if (sameClip) {
         video.currentTime = localTime;
       } else {
-        pendingSeekRef.current = { localTime, autoPlay: !video.paused };
+        pendingSeekRef.current = { localTime, autoPlay: shouldAutoPlay };
       }
-      syncBgAudio(clamped, !video.paused);
+      syncAudioState(clamped, shouldAutoPlay, targetInfo);
+      return sameClip;
     },
-    [activeClipOffset, clipOffsets, onTimeUpdate, syncBgAudio, totalDuration]
+    [activeClipOffset, clipOffsets, onTimeUpdate, syncAudioState, totalDuration]
   );
 
   useEffect(() => {
-    onRegisterSeek(seekGlobal);
+    onRegisterSeek((t: number) => {
+      seekGlobal(t);
+    });
   }, [onRegisterSeek, seekGlobal]);
 
   // Apply pending seek after <video> switches src across clips
@@ -175,6 +369,7 @@ export default function VideoPreview({
     video.currentTime = localTime;
     if (autoPlay) {
       video.play().catch(() => {});
+      setPlaying(true);
     }
   }, []);
 
@@ -182,7 +377,6 @@ export default function VideoPreview({
     const video = videoRef.current;
     if (!video || !activeClipOffset) return;
     if (video.paused) {
-      // If playhead is inside a removed segment, jump to next kept range (or first)
       const inKept = keptGlobalRanges.some(
         (r) => currentTime >= r.start - 0.02 && currentTime < r.end - 0.02
       );
@@ -190,17 +384,28 @@ export default function VideoPreview({
         const nextRange =
           keptGlobalRanges.find((r) => r.start > currentTime) ??
           keptGlobalRanges[0];
-        seekGlobal(nextRange.start);
+        const sameClip = seekGlobal(nextRange.start, true);
+        setPlaying(true);
+        if (sameClip) {
+          video.play().catch(() => {});
+        }
+        return;
       }
       video.play().catch(() => {});
       setPlaying(true);
-      syncBgAudio(currentTime, true);
+      syncAudioState(currentTime, true);
     } else {
       video.pause();
       setPlaying(false);
-      syncBgAudio(currentTime, false);
+      syncAudioState(currentTime, false);
     }
-  }, [activeClipOffset, currentTime, keptGlobalRanges, seekGlobal, syncBgAudio]);
+  }, [
+    activeClipOffset,
+    currentTime,
+    keptGlobalRanges,
+    seekGlobal,
+    syncAudioState,
+  ]);
 
   const handleTimeUpdate = useCallback(() => {
     const video = videoRef.current;
@@ -226,20 +431,26 @@ export default function VideoPreview({
             };
             onTimeUpdate(nextRange.start);
           }
-          syncBgAudio(nextRange.start, true);
+          syncAudioState(nextRange.start, true);
           return;
         } else {
           video.pause();
           setPlaying(false);
-          syncBgAudio(globalTime, false);
+          syncAudioState(globalTime, false);
           return;
         }
       }
     }
 
     onTimeUpdate(globalTime);
-    syncBgAudio(globalTime, !video.paused);
-  }, [activeClipIndex, activeClipOffset, keptGlobalRanges, onTimeUpdate, syncBgAudio]);
+    syncAudioState(globalTime, !video.paused);
+  }, [
+    activeClipIndex,
+    activeClipOffset,
+    keptGlobalRanges,
+    onTimeUpdate,
+    syncAudioState,
+  ]);
 
   const handleEnded = useCallback(() => {
     if (!activeClipOffset) return;
@@ -248,12 +459,19 @@ export default function VideoPreview({
       const nextClip = clipOffsets[nextClipIndex];
       pendingSeekRef.current = { localTime: 0, autoPlay: true };
       onTimeUpdate(nextClip.globalStart);
-      syncBgAudio(nextClip.globalStart, true);
+      syncAudioState(nextClip.globalStart, true, nextClip);
     } else {
       setPlaying(false);
-      syncBgAudio(totalDuration, false);
+      syncAudioState(totalDuration, false);
     }
-  }, [activeClipIndex, activeClipOffset, clipOffsets, onTimeUpdate, syncBgAudio, totalDuration]);
+  }, [
+    activeClipIndex,
+    activeClipOffset,
+    clipOffsets,
+    onTimeUpdate,
+    syncAudioState,
+    totalDuration,
+  ]);
 
   const restart = useCallback(() => {
     const firstStart = keptGlobalRanges[0]?.start ?? 0;
@@ -270,11 +488,28 @@ export default function VideoPreview({
     }
   }, []);
 
-  // Keyboard shortcuts: Space for play/pause, Left/Right arrows to nudge
+  // Keyboard shortcuts: exclude interactive/editable controls so native Space/Arrow activation works
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          tag === "BUTTON" ||
+          tag === "A" ||
+          tag === "SUMMARY" ||
+          target.isContentEditable ||
+          target.closest(
+            'button, a, input, textarea, select, [role="button"], [role="slider"], [contenteditable="true"]'
+          )
+        ) {
+          return;
+        }
+      }
+
       if (e.code === "Space") {
         e.preventDefault();
         togglePlay();
@@ -290,27 +525,30 @@ export default function VideoPreview({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [currentTime, seekGlobal, togglePlay]);
 
-  // Compute live CSS fade opacity for WYSIWYG transition preview
+  // Compute live CSS fade opacity from cumulative kept playback time & kept duration
   const videoFadeOpacity = useMemo(() => {
     let op = 1;
     if (
       transitions.fadeInDuration > 0 &&
-      currentTime < transitions.fadeInDuration
+      keptCurrentTime < transitions.fadeInDuration
     ) {
-      op = Math.min(op, Math.max(0, currentTime / transitions.fadeInDuration));
+      op = Math.min(
+        op,
+        Math.max(0, keptCurrentTime / transitions.fadeInDuration)
+      );
     }
     if (
       transitions.fadeOutDuration > 0 &&
-      totalDuration > 0 &&
-      currentTime > totalDuration - transitions.fadeOutDuration
+      totalKeptDuration > 0 &&
+      keptCurrentTime > totalKeptDuration - transitions.fadeOutDuration
     ) {
-      const remaining = Math.max(0, totalDuration - currentTime);
+      const remaining = Math.max(0, totalKeptDuration - keptCurrentTime);
       op = Math.min(op, remaining / transitions.fadeOutDuration);
     }
     return op;
   }, [
-    currentTime,
-    totalDuration,
+    keptCurrentTime,
+    totalKeptDuration,
     transitions.fadeInDuration,
     transitions.fadeOutDuration,
   ]);
@@ -336,10 +574,10 @@ export default function VideoPreview({
   };
 
   const watermarkPosClass: Record<WatermarkOverlay["position"], string> = {
-    "top-left": "top-3 left-3",
-    "top-right": "top-3 right-3",
-    "bottom-left": "bottom-3 left-3",
-    "bottom-right": "bottom-3 right-3",
+    "top-left": "top-[4%] left-[4%]",
+    "top-right": "top-[4%] right-[4%]",
+    "bottom-left": "bottom-[4%] left-[4%]",
+    "bottom-right": "bottom-[4%] right-[4%]",
   };
 
   if (!activeClipUrl) {
@@ -350,68 +588,91 @@ export default function VideoPreview({
     );
   }
 
+  const renderedHeight = videoRect?.height ?? 360;
+
   return (
     <div className="flex-1 flex flex-col bg-surface rounded-lg border border-border overflow-hidden min-h-0">
-      <div className="flex-1 relative flex items-center justify-center bg-black min-h-0 overflow-hidden">
-        <video
-          ref={videoRef}
-          src={activeClipUrl}
-          className="max-w-full max-h-full object-contain transition-opacity duration-75"
-          style={{ opacity: videoFadeOpacity }}
-          onTimeUpdate={handleTimeUpdate}
-          onLoadedData={handleLoadedData}
-          onEnded={handleEnded}
-          onClick={togglePlay}
-          playsInline
-        />
+      <div
+        ref={containerRef}
+        className="flex-1 relative flex items-center justify-center bg-black min-h-0 overflow-hidden"
+      >
+        {/* Wrapper matching the actual rendered video rectangle so overlays align with exported video frame */}
+        <div
+          className="relative flex items-center justify-center overflow-hidden"
+          style={
+            videoRect
+              ? { width: `${videoRect.width}px`, height: `${videoRect.height}px` }
+              : { width: "100%", height: "100%" }
+          }
+        >
+          <video
+            ref={videoRef}
+            src={activeClipUrl}
+            className="w-full h-full object-contain transition-opacity duration-75"
+            style={{ opacity: videoFadeOpacity }}
+            onTimeUpdate={handleTimeUpdate}
+            onLoadedData={handleLoadedData}
+            onEnded={handleEnded}
+            onClick={togglePlay}
+            playsInline
+          />
+
+          {/* Live Watermark preview inside rendered video frame */}
+          {watermark.enabled && (watermark.imageUrl || watermark.text.trim()) && (
+            <div
+              className={`absolute pointer-events-none select-none ${watermarkPosClass[watermark.position]}`}
+              style={{ opacity: watermark.opacity }}
+            >
+              {watermark.imageUrl ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={watermark.imageUrl}
+                  alt="Watermark"
+                  style={{
+                    maxWidth: videoRect ? `${Math.round(videoRect.width * 0.22)}px` : "22%",
+                  }}
+                  className="max-h-16 object-contain drop-shadow"
+                />
+              ) : (
+                <span
+                  className="text-white font-semibold drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)] whitespace-nowrap"
+                  style={{
+                    fontSize: `${Math.max(10, Math.round(renderedHeight * 0.036))}px`,
+                  }}
+                >
+                  {watermark.text}
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* Live Text Captions preview inside rendered video frame */}
+          {activeCaptions.map((cap) => {
+            const posClass =
+              cap.position === "top"
+                ? "top-[14%] -translate-y-1/2"
+                : cap.position === "center"
+                  ? "top-1/2 -translate-y-1/2"
+                  : "top-[85%] -translate-y-1/2";
+            return (
+              <div
+                key={cap.id}
+                className={`absolute left-1/2 -translate-x-1/2 pointer-events-none select-none px-3 py-1 rounded bg-black/55 text-center max-w-[90%] whitespace-pre-wrap font-bold drop-shadow ${posClass}`}
+                style={{
+                  color: cap.color || "#ffffff",
+                  fontSize: `${Math.max(10, Math.round((cap.fontSize / 720) * renderedHeight))}px`,
+                }}
+              >
+                {cap.text}
+              </div>
+            );
+          })}
+        </div>
 
         {/* Hidden background audio track for live preview */}
         {audioOverlay && (
           <audio ref={bgAudioRef} src={audioOverlay.url} loop preload="auto" />
         )}
-
-        {/* Live Watermark preview */}
-        {watermark.enabled && (watermark.imageUrl || watermark.text.trim()) && (
-          <div
-            className={`absolute pointer-events-none select-none ${watermarkPosClass[watermark.position]}`}
-            style={{ opacity: watermark.opacity }}
-          >
-            {watermark.imageUrl ? (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img
-                src={watermark.imageUrl}
-                alt="Watermark"
-                className="max-h-12 max-w-36 object-contain drop-shadow"
-              />
-            ) : (
-              <span className="text-white text-sm font-semibold drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)]">
-                {watermark.text}
-              </span>
-            )}
-          </div>
-        )}
-
-        {/* Live Text Captions preview */}
-        {activeCaptions.map((cap) => {
-          const posClass =
-            cap.position === "top"
-              ? "top-[12%]"
-              : cap.position === "center"
-                ? "top-1/2 -translate-y-1/2"
-                : "bottom-[12%]";
-          return (
-            <div
-              key={cap.id}
-              className={`absolute left-1/2 -translate-x-1/2 pointer-events-none select-none px-3 py-1 rounded bg-black/55 text-center max-w-[85%] whitespace-pre-wrap font-bold drop-shadow ${posClass}`}
-              style={{
-                color: cap.color || "#ffffff",
-                fontSize: `${Math.max(12, Math.round(cap.fontSize * 0.55))}px`,
-              }}
-            >
-              {cap.text}
-            </div>
-          );
-        })}
 
         {/* Multi-clip indicator badge */}
         {clips.length > 1 && activeClipOffset && (

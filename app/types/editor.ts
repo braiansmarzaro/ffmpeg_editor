@@ -75,6 +75,15 @@ export interface ClipExportSegment {
   clip: Clip;
   start: number;
   end: number;
+  /** Start timestamp of this segment on the original global timeline */
+  globalStart: number;
+  /** End timestamp of this segment on the original global timeline */
+  globalEnd: number;
+}
+
+export interface TimeInterval {
+  start: number;
+  end: number;
 }
 
 export const LARGE_FILE_THRESHOLD_BYTES = 500 * 1024 * 1024; // 500 MB
@@ -102,8 +111,9 @@ export function getSegments(
 ): Segment[] {
   if (duration <= 0) return [];
   const removedSet = new Set(removedSegments);
+  const EPS = 0.0005;
   const sortedCuts = [...cuts]
-    .filter((c) => c > 0.01 && c < duration - 0.01)
+    .filter((c) => c > EPS && c < duration - EPS)
     .sort((a, b) => a - b);
   const boundaries = [0, ...sortedCuts, duration];
   const segments: Segment[] = [];
@@ -127,4 +137,55 @@ export function hasActiveEffects(options: ExportOptions): boolean {
     watermark.enabled &&
     (watermark.imageFile !== null || watermark.text.trim().length > 0);
   return hasTransitions || hasAudio || hasCaptions || hasWatermark;
+}
+
+/**
+ * Maps a point on the untrimmed global timeline to cumulative kept playback time.
+ */
+export function mapGlobalTimeToKeptTime(
+  globalTime: number,
+  keptGlobalRanges: TimeInterval[]
+): number {
+  let keptCursor = 0;
+  for (const range of keptGlobalRanges) {
+    if (globalTime <= range.start) {
+      return keptCursor;
+    }
+    if (globalTime < range.end) {
+      return keptCursor + (globalTime - range.start);
+    }
+    keptCursor += range.end - range.start;
+  }
+  return keptCursor;
+}
+
+/**
+ * Maps an interval [start, end] on the untrimmed global timeline onto one or more
+ * contiguous intervals on the concatenated kept output timeline.
+ */
+export function mapIntervalToKeptIntervals(
+  start: number,
+  end: number,
+  keptGlobalRanges: TimeInterval[]
+): TimeInterval[] {
+  const mapped: TimeInterval[] = [];
+  let keptCursor = 0;
+
+  for (const range of keptGlobalRanges) {
+    const overlapStart = Math.max(start, range.start);
+    const overlapEnd = Math.min(end, range.end);
+    if (overlapEnd > overlapStart + 0.0005) {
+      const outStart = keptCursor + (overlapStart - range.start);
+      const outEnd = keptCursor + (overlapEnd - range.start);
+      const prev = mapped[mapped.length - 1];
+      if (prev && Math.abs(prev.end - outStart) < 0.001) {
+        prev.end = outEnd;
+      } else {
+        mapped.push({ start: outStart, end: outEnd });
+      }
+    }
+    keptCursor += range.end - range.start;
+  }
+
+  return mapped;
 }

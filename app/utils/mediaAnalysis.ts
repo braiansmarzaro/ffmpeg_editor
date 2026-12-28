@@ -227,12 +227,18 @@ export async function renderCaptionToPng(
   color: string
 ): Promise<Uint8Array> {
   const canvas = document.createElement("canvas");
-  canvas.width = Math.max(320, width || 1280);
-  canvas.height = Math.max(180, height || 720);
+  canvas.width = Math.max(2, Math.round(width || 1280));
+  canvas.height = Math.max(2, Math.round(height || 720));
   const ctx = canvas.getContext("2d");
   if (!ctx) return new Uint8Array();
 
-  const scaledFont = Math.max(16, Math.round((fontSize / 720) * canvas.height));
+  const scaledFont = Math.max(
+    8,
+    Math.min(
+      Math.round(canvas.height * 0.2),
+      Math.round((fontSize / 720) * canvas.height)
+    )
+  );
   ctx.font = `700 ${scaledFont}px sans-serif`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
@@ -250,7 +256,7 @@ export async function renderCaptionToPng(
   // Semi-transparent pill background for legibility
   const maxWidth = Math.max(
     ...lines.map((l) => ctx.measureText(l).width),
-    40
+    Math.min(40, canvas.width * 0.4)
   );
   const padX = Math.round(scaledFont * 0.6);
   const padY = Math.round(scaledFont * 0.35);
@@ -290,13 +296,13 @@ export async function renderTextWatermarkToPng(
   opacity: number
 ): Promise<Uint8Array> {
   const canvas = document.createElement("canvas");
-  canvas.width = Math.max(320, width || 1280);
-  canvas.height = Math.max(180, height || 720);
+  canvas.width = Math.max(2, Math.round(width || 1280));
+  canvas.height = Math.max(2, Math.round(height || 720));
   const ctx = canvas.getContext("2d");
   if (!ctx) return new Uint8Array();
 
-  const fontSize = Math.max(16, Math.round(canvas.height * 0.036));
-  const margin = Math.round(canvas.height * 0.04);
+  const fontSize = Math.max(8, Math.round(canvas.height * 0.036));
+  const margin = Math.max(4, Math.round(canvas.height * 0.04));
 
   ctx.save();
   ctx.globalAlpha = Math.min(1, Math.max(0.1, opacity));
