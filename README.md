@@ -44,4 +44,4 @@ Open [http://localhost:3000](http://localhost:3000) in your browser.
 
 [`vercel.json`](vercel.json) and [`next.config.ts`](next.config.ts) configure:
 - `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` on all routes (enabling `SharedArrayBuffer` multi-threading).
-- `Cross-Origin-Resource-Policy: same-origin` and immutable caching on `/ffmpeg/*`.
+- `Cross-Origin-Resource-Policy: same-origin` and revalidated caching (`max-age=0, must-revalidate`) on `/ffmpeg/*`.

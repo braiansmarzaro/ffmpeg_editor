@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useCallback, useRef, useMemo, useEffect } from "react";
-import { History, Trash2 } from "lucide-react";
+import { AlertTriangle, History, Trash2, X } from "lucide-react";
 import TopBar from "./components/TopBar";
 import VideoPreview from "./components/VideoPreview";
 import Timeline from "./components/Timeline";
@@ -106,6 +106,7 @@ export default function Home() {
   const [currentTime, setCurrentTime] = useState(0);
   const [exportMode, setExportMode] = useState<ExportMode>("copy");
   const [pendingDraft, setPendingDraft] = useState<PersistedDraft | null>(null);
+  const [draftNotice, setDraftNotice] = useState<string | null>(null);
 
   const {
     clips,
@@ -119,6 +120,8 @@ export default function Home() {
   const seekFnRef = useRef<((globalTime: number) => void) | null>(null);
   const projectGenRef = useRef(0);
   const ownedUrlsRef = useRef<Set<string>>(new Set());
+  const hasHadClipsRef = useRef(false);
+  const draftOpGenRef = useRef(0);
 
   // Check IndexedDB for an auto-saved draft on initial mount
   useEffect(() => {
@@ -133,13 +136,41 @@ export default function Home() {
     };
   }, []);
 
-  // Debounced IndexedDB auto-save whenever project has clips
+  // Debounced IndexedDB auto-save, coordinated clearing when project becomes empty, and failure/size-limit reporting
   useEffect(() => {
-    if (clips.length === 0) return;
-    const totalBytes = estimateDraftSizeBytes(clips, audioOverlay, watermark);
-    if (totalBytes > MAX_DRAFT_BYTES) return;
+    const myOp = ++draftOpGenRef.current;
 
-    const timer = window.setTimeout(() => {
+    if (clips.length === 0) {
+      // Clear stored draft only if an existing project became empty (not on initial empty mount awaiting restore)
+      if (hasHadClipsRef.current) {
+        clearDraft()
+          .catch(() => {})
+          .finally(() => {
+            if (draftOpGenRef.current === myOp) {
+              setDraftNotice(null);
+            }
+          });
+      }
+      return;
+    }
+
+    hasHadClipsRef.current = true;
+    const totalBytes = estimateDraftSizeBytes(clips, audioOverlay, watermark);
+    if (totalBytes > MAX_DRAFT_BYTES) {
+      clearDraft()
+        .catch(() => {})
+        .finally(() => {
+          if (draftOpGenRef.current === myOp) {
+            setDraftNotice(
+              "Auto-save paused: project exceeds the 400 MB browser storage limit."
+            );
+          }
+        });
+      return;
+    }
+
+    const timer = window.setTimeout(async () => {
+      if (draftOpGenRef.current !== myOp) return;
       const draft = serializeDraft({
         projectName,
         exportMode,
@@ -150,7 +181,15 @@ export default function Home() {
         textOverlays,
         watermark,
       });
-      saveDraft(draft).catch(() => {});
+      const saved = await saveDraft(draft).catch(() => false);
+      if (draftOpGenRef.current !== myOp) return;
+      if (saved) {
+        setDraftNotice(null);
+      } else {
+        setDraftNotice(
+          "Auto-save unavailable: could not persist draft to browser storage."
+        );
+      }
     }, 600);
 
     return () => window.clearTimeout(timer);
@@ -796,6 +835,26 @@ export default function Home() {
               <span>Discard</span>
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Auto-save warning / disabled notice */}
+      {draftNotice && (
+        <div
+          role="status"
+          className="px-4 py-1.5 bg-amber-500/15 border-b border-amber-500/30 text-amber-500 text-xs flex items-center justify-between gap-2 shrink-0"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle size={14} className="shrink-0" />
+            <span className="truncate">{draftNotice}</span>
+          </div>
+          <button
+            onClick={() => setDraftNotice(null)}
+            className="p-0.5 rounded hover:bg-amber-500/20 transition-colors shrink-0"
+            aria-label="Dismiss auto-save notice"
+          >
+            <X size={14} />
+          </button>
         </div>
       )}
 
