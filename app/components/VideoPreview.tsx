@@ -3,6 +3,7 @@
 import { useRef, useEffect, useCallback, useState, useMemo } from "react";
 import { Play, Pause, SkipBack, Volume2, VolumeX } from "lucide-react";
 import {
+  DEFAULT_CLIP_ADJUSTMENTS,
   getSegments,
   mapGlobalTimeToKeptTime,
   type AudioOverlay,
@@ -63,17 +64,22 @@ function computeDynamicDuckGain(
   if (!audioOverlay.ducking) return 1;
   if (!clip || clip.waveform.length === 0 || clip.duration <= 0) return 1;
 
+  // Respect per-clip mute & volume before threshold detection to match FFmpeg sidechaincompress
+  const clipGain = clip.adjustments.muted
+    ? 0
+    : Math.max(0, Math.min(1, clip.adjustments.volume));
+  if (clipGain <= 0) return 1;
+
   const idx = Math.min(
     clip.waveform.length - 1,
     Math.max(0, Math.floor((localTime / clip.duration) * clip.waveform.length))
   );
-  // Small local window average for smoother speech activity detection
   const prev = clip.waveform[Math.max(0, idx - 1)] ?? 0;
   const curr = clip.waveform[idx] ?? 0;
   const next = clip.waveform[Math.min(clip.waveform.length - 1, idx + 1)] ?? 0;
-  const level = (prev + curr * 2 + next) / 4;
+  const level = ((prev + curr * 2 + next) / 4) * clipGain;
 
-  const THRESHOLD = 0.05; // Matches FFmpeg sidechaincompress threshold=0.05
+  const THRESHOLD = 0.05;
   if (level <= THRESHOLD) return 1;
 
   const over = (level - THRESHOLD) / (1 - THRESHOLD);
@@ -100,7 +106,6 @@ export default function VideoPreview({
   const [muted, setMuted] = useState(false);
   const [containerSize, setContainerSize] = useState({ width: 0, height: 0 });
 
-  // Track rendered container dimensions to size the overlay wrapper to the actual video rect
   useEffect(() => {
     const el = containerRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
@@ -114,7 +119,6 @@ export default function VideoPreview({
     return () => observer.disconnect();
   }, []);
 
-  // Track which clip is loaded into the <video> element
   const clipOffsets: ClipOffset[] = useMemo(() => {
     const offsets: ClipOffset[] = [];
     let cursor = 0;
@@ -127,7 +131,6 @@ export default function VideoPreview({
     return offsets;
   }, [clips]);
 
-  // Find active clip index for currentTime
   let activeClipIndex = 0;
   for (let i = 0; i < clipOffsets.length; i++) {
     const info = clipOffsets[i];
@@ -140,6 +143,8 @@ export default function VideoPreview({
     }
   }
   const activeClipOffset = clipOffsets[activeClipIndex] ?? null;
+  const activeAdj =
+    activeClipOffset?.clip.adjustments ?? DEFAULT_CLIP_ADJUSTMENTS;
 
   const pendingSeekRef = useRef<{
     localTime: number;
@@ -147,32 +152,39 @@ export default function VideoPreview({
   } | null>(null);
 
   const activeClipUrl = activeClipOffset?.clip.url ?? null;
+  const isQuarterTurn = activeAdj.rotation === 90 || activeAdj.rotation === 270;
 
-  // Compute rendered video rectangle inside container (matching object-contain)
   const videoRect = useMemo(() => {
     const cw = containerSize.width;
     const ch = containerSize.height;
     if (cw <= 0 || ch <= 0) return null;
-    const vw = activeClipOffset?.clip.width || 16;
-    const vh = activeClipOffset?.clip.height || 9;
+    const rawW = activeClipOffset?.clip.width || 16;
+    const rawH = activeClipOffset?.clip.height || 9;
+    let videoAspect = isQuarterTurn ? rawH / rawW : rawW / rawH;
+    if (activeAdj.aspectRatio === "16:9") videoAspect = 16 / 9;
+    else if (activeAdj.aspectRatio === "9:16") videoAspect = 9 / 16;
+    else if (activeAdj.aspectRatio === "1:1") videoAspect = 1;
+
     const containerAspect = cw / ch;
-    const videoAspect = vw / vh;
     if (videoAspect > containerAspect) {
       return { width: cw, height: cw / videoAspect };
     }
     return { width: ch * videoAspect, height: ch };
   }, [
+    activeAdj.aspectRatio,
     activeClipOffset?.clip.height,
     activeClipOffset?.clip.width,
     containerSize.height,
     containerSize.width,
+    isQuarterTurn,
   ]);
 
-  // Compute global kept intervals for segment-skipping & kept-time mapping
+  // Speed-weighted global kept ranges shared across fades, audio sync, and segment skipping
   const keptGlobalRanges = useMemo(() => {
     const ranges: {
       start: number;
       end: number;
+      speed: number;
       clipIndex: number;
       clipStart: number;
     }[] = [];
@@ -182,11 +194,13 @@ export default function VideoPreview({
         info.clip.cuts,
         info.clip.removedSegments
       );
+      const speed = Math.max(0.5, Math.min(2, info.clip.adjustments.speed));
       for (const seg of segs) {
         if (seg.kept) {
           ranges.push({
             start: info.globalStart + seg.start,
             end: info.globalStart + seg.end,
+            speed,
             clipIndex,
             clipStart: info.globalStart,
           });
@@ -197,23 +211,28 @@ export default function VideoPreview({
   }, [clipOffsets]);
 
   const totalKeptDuration = useMemo(
-    () => keptGlobalRanges.reduce((acc, r) => acc + (r.end - r.start), 0),
+    () =>
+      keptGlobalRanges.reduce(
+        (acc, r) => acc + (r.end - r.start) / r.speed,
+        0
+      ),
     [keptGlobalRanges]
   );
 
-  // Cumulative kept playback time (used for fade envelopes and background audio sync)
   const keptCurrentTime = useMemo(
     () => mapGlobalTimeToKeptTime(currentTime, keptGlobalRanges),
     [currentTime, keptGlobalRanges]
   );
 
-  // Sync video & background audio volumes (fade envelopes + source-driven ducking + kept-time sync)
   const syncAudioState = useCallback(
     (
       globalTime: number,
       shouldPlay: boolean,
       clipOffsetOverride?: ClipOffset | null
     ) => {
+      const targetOffset = clipOffsetOverride ?? activeClipOffset;
+      const targetAdj =
+        targetOffset?.clip.adjustments ?? DEFAULT_CLIP_ADJUSTMENTS;
       const keptTime = mapGlobalTimeToKeptTime(globalTime, keptGlobalRanges);
       const fadeGain = computeAudioFadeGain(
         keptTime,
@@ -221,16 +240,30 @@ export default function VideoPreview({
         transitions
       );
 
-      // Original video volume: 1.0 * fadeGain (matches FFmpeg amix normalize=0)
       const video = videoRef.current;
       if (video) {
-        video.volume = muted ? 0 : fadeGain;
+        if (Math.abs(video.playbackRate - targetAdj.speed) > 0.01) {
+          video.playbackRate = targetAdj.speed;
+        }
+        const clipVol = targetAdj.muted
+          ? 0
+          : Math.max(0, Math.min(1, targetAdj.volume));
+        video.volume = muted ? 0 : Math.max(0, Math.min(1, clipVol * fadeGain));
       }
 
       const audio = bgAudioRef.current;
       if (!audio || !audioOverlay) return;
 
-      const targetOffset = clipOffsetOverride ?? activeClipOffset;
+      const audioStart = audioOverlay.startTime ?? 0;
+      const audioEnd = audioOverlay.endTime ?? totalDuration;
+      const withinAudioWindow =
+        globalTime >= audioStart - 0.05 && globalTime <= audioEnd + 0.05;
+
+      if (!withinAudioWindow) {
+        if (!audio.paused) audio.pause();
+        return;
+      }
+
       const localTime = targetOffset
         ? Math.max(0, globalTime - targetOffset.globalStart)
         : 0;
@@ -242,14 +275,15 @@ export default function VideoPreview({
 
       audio.volume = muted
         ? 0
-        : Math.max(
-            0,
-            Math.min(1, audioOverlay.volume * duckGain * fadeGain)
-          );
+        : Math.max(0, Math.min(1, audioOverlay.volume * duckGain * fadeGain));
 
-      // Synchronize background music to cumulative kept playback time so skipping removed segments keeps music continuous
+      const keptAudioStart = mapGlobalTimeToKeptTime(
+        audioStart,
+        keptGlobalRanges
+      );
+      const audioElapsed = Math.max(0, keptTime - keptAudioStart);
       if (audio.duration && isFinite(audio.duration) && audio.duration > 0) {
-        const target = keptTime % audio.duration;
+        const target = audioElapsed % audio.duration;
         if (Math.abs(audio.currentTime - target) > 0.35) {
           audio.currentTime = target;
         }
@@ -265,17 +299,16 @@ export default function VideoPreview({
       audioOverlay,
       keptGlobalRanges,
       muted,
+      totalDuration,
       totalKeptDuration,
       transitions,
     ]
   );
 
-  // Keep volumes in sync when transition/audioOverlay/mute settings change while paused or playing
   useEffect(() => {
     syncAudioState(currentTime, playing);
   }, [currentTime, playing, syncAudioState]);
 
-  // Reconcile media element position & playback state when clips are reordered or removed
   const clipListKey = clips.map((c) => c.id).join("|");
   const prevClipListKeyRef = useRef(clipListKey);
   const currentTimeRef = useRef(currentTime);
@@ -314,7 +347,6 @@ export default function VideoPreview({
     }
   }, [activeClipOffset, clipListKey, totalDuration]);
 
-  // Register global seek handler for parent / Timeline
   const seekGlobal = useCallback(
     (targetGlobalTime: number, autoPlayOverride?: boolean): boolean => {
       const clamped = Math.max(0, Math.min(targetGlobalTime, totalDuration));
@@ -360,10 +392,11 @@ export default function VideoPreview({
     });
   }, [onRegisterSeek, seekGlobal]);
 
-  // Apply pending seek after <video> switches src across clips
   const handleLoadedData = useCallback(() => {
     const video = videoRef.current;
-    if (!video || !pendingSeekRef.current) return;
+    if (!video) return;
+    video.playbackRate = activeAdj.speed;
+    if (!pendingSeekRef.current) return;
     const { localTime, autoPlay } = pendingSeekRef.current;
     pendingSeekRef.current = null;
     video.currentTime = localTime;
@@ -371,7 +404,7 @@ export default function VideoPreview({
       video.play().catch(() => {});
       setPlaying(true);
     }
-  }, []);
+  }, [activeAdj.speed]);
 
   const togglePlay = useCallback(() => {
     const video = videoRef.current;
@@ -413,7 +446,6 @@ export default function VideoPreview({
 
     const globalTime = activeClipOffset.globalStart + video.currentTime;
 
-    // During playback, automatically skip removed segments
     if (!video.paused && keptGlobalRanges.length > 0) {
       const currentRange = keptGlobalRanges.find(
         (r) => globalTime >= r.start - 0.04 && globalTime <= r.end + 0.04
@@ -488,9 +520,9 @@ export default function VideoPreview({
     }
   }, []);
 
-  // Keyboard shortcuts: exclude interactive/editable controls so native Space/Arrow activation works
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       if (target) {
         const tag = target.tagName;
@@ -525,7 +557,6 @@ export default function VideoPreview({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [currentTime, seekGlobal, togglePlay]);
 
-  // Compute live CSS fade opacity from cumulative kept playback time & kept duration
   const videoFadeOpacity = useMemo(() => {
     let op = 1;
     if (
@@ -553,7 +584,6 @@ export default function VideoPreview({
     transitions.fadeOutDuration,
   ]);
 
-  // Active captions at current playhead
   const activeCaptions = useMemo(
     () =>
       textOverlays.filter(
@@ -580,6 +610,16 @@ export default function VideoPreview({
     "bottom-right": "bottom-[4%] right-[4%]",
   };
 
+  // CSS transforms apply right-to-left: put flips BEFORE rotate so rotation happens first,
+  // matching FFmpeg's transpose -> hflip/vflip order.
+  const videoTransform = useMemo(() => {
+    const parts: string[] = [];
+    if (activeAdj.flipH) parts.push("scaleX(-1)");
+    if (activeAdj.flipV) parts.push("scaleY(-1)");
+    if (activeAdj.rotation !== 0) parts.push(`rotate(${activeAdj.rotation}deg)`);
+    return parts.length > 0 ? parts.join(" ") : undefined;
+  }, [activeAdj.flipH, activeAdj.flipV, activeAdj.rotation]);
+
   if (!activeClipUrl) {
     return (
       <div className="flex-1 flex items-center justify-center bg-surface rounded-lg border border-border">
@@ -589,6 +629,22 @@ export default function VideoPreview({
   }
 
   const renderedHeight = videoRect?.height ?? 360;
+  const isCropped = activeAdj.aspectRatio !== "original";
+
+  // For 90°/270° rotation, swap pre-transform width/height and disable flex shrink/max-width
+  // so the rotated frame fills videoRect edge-to-edge just like FFmpeg transpose.
+  const videoInlineStyle: React.CSSProperties = {
+    opacity: videoFadeOpacity,
+    transform: videoTransform,
+    ...(isQuarterTurn && videoRect
+      ? {
+          width: `${videoRect.height}px`,
+          height: `${videoRect.width}px`,
+          maxWidth: "none",
+          maxHeight: "none",
+        }
+      : {}),
+  };
 
   return (
     <div className="flex-1 flex flex-col bg-surface rounded-lg border border-border overflow-hidden min-h-0">
@@ -596,7 +652,6 @@ export default function VideoPreview({
         ref={containerRef}
         className="flex-1 relative flex items-center justify-center bg-black min-h-0 overflow-hidden"
       >
-        {/* Wrapper matching the actual rendered video rectangle so overlays align with exported video frame */}
         <div
           className="relative flex items-center justify-center overflow-hidden"
           style={
@@ -608,8 +663,10 @@ export default function VideoPreview({
           <video
             ref={videoRef}
             src={activeClipUrl}
-            className="w-full h-full object-contain transition-opacity duration-75"
-            style={{ opacity: videoFadeOpacity }}
+            className={`transition-opacity duration-75 ${
+              isQuarterTurn ? "shrink-0" : "w-full h-full"
+            } ${isCropped ? "object-cover" : "object-contain"}`}
+            style={videoInlineStyle}
             onTimeUpdate={handleTimeUpdate}
             onLoadedData={handleLoadedData}
             onEnded={handleEnded}
@@ -617,7 +674,6 @@ export default function VideoPreview({
             playsInline
           />
 
-          {/* Live Watermark preview inside rendered video frame */}
           {watermark.enabled && (watermark.imageUrl || watermark.text.trim()) && (
             <div
               className={`absolute pointer-events-none select-none ${watermarkPosClass[watermark.position]}`}
@@ -629,7 +685,9 @@ export default function VideoPreview({
                   src={watermark.imageUrl}
                   alt="Watermark"
                   style={{
-                    maxWidth: videoRect ? `${Math.round(videoRect.width * 0.22)}px` : "22%",
+                    maxWidth: videoRect
+                      ? `${Math.round(videoRect.width * 0.22)}px`
+                      : "22%",
                   }}
                   className="max-h-16 object-contain drop-shadow"
                 />
@@ -646,7 +704,6 @@ export default function VideoPreview({
             </div>
           )}
 
-          {/* Live Text Captions preview inside rendered video frame */}
           {activeCaptions.map((cap) => {
             const posClass =
               cap.position === "top"
@@ -669,12 +726,10 @@ export default function VideoPreview({
           })}
         </div>
 
-        {/* Hidden background audio track for live preview */}
         {audioOverlay && (
           <audio ref={bgAudioRef} src={audioOverlay.url} loop preload="auto" />
         )}
 
-        {/* Multi-clip indicator badge */}
         {clips.length > 1 && activeClipOffset && (
           <div className="absolute top-2 left-2 px-2 py-0.5 rounded bg-black/65 text-[10px] font-mono text-white/90 pointer-events-none">
             Clip {activeClipIndex + 1}/{clips.length}:{" "}
@@ -709,7 +764,7 @@ export default function VideoPreview({
         </button>
 
         <span className="text-[11px] text-muted hidden sm:inline">
-          Space: Play &middot; &larr;/&rarr;: Seek
+          Space: Play &middot; &larr;/&rarr;: Seek &middot; Ctrl+Z/Y: Undo/Redo
         </span>
 
         <span className="text-xs font-mono text-muted ml-auto">
