@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useCallback, useRef, useMemo, useEffect } from "react";
+import { History, Trash2 } from "lucide-react";
 import TopBar from "./components/TopBar";
 import VideoPreview from "./components/VideoPreview";
 import Timeline from "./components/Timeline";
@@ -39,6 +40,15 @@ import {
   undoHistory,
   type HistoryState,
 } from "./utils/history";
+import {
+  clearDraft,
+  estimateDraftSizeBytes,
+  loadDraft,
+  MAX_DRAFT_BYTES,
+  saveDraft,
+  serializeDraft,
+  type PersistedDraft,
+} from "./utils/draftStorage";
 
 interface EditorSnapshot {
   clips: Clip[];
@@ -95,6 +105,7 @@ export default function Home() {
   const [activeClipId, setActiveClipId] = useState<string | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [exportMode, setExportMode] = useState<ExportMode>("copy");
+  const [pendingDraft, setPendingDraft] = useState<PersistedDraft | null>(null);
 
   const {
     clips,
@@ -107,13 +118,56 @@ export default function Home() {
 
   const seekFnRef = useRef<((globalTime: number) => void) | null>(null);
   const projectGenRef = useRef(0);
-  // Track all blob URLs created across clips, audio overlays, and watermark logos
   const ownedUrlsRef = useRef<Set<string>>(new Set());
 
-  // History-aware blob URL garbage collection: revoke only URLs unreferenced by past, present, and future
+  // Check IndexedDB for an auto-saved draft on initial mount
+  useEffect(() => {
+    let active = true;
+    loadDraft().then((draft) => {
+      if (active && draft) {
+        setPendingDraft(draft);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Debounced IndexedDB auto-save whenever project has clips
+  useEffect(() => {
+    if (clips.length === 0) return;
+    const totalBytes = estimateDraftSizeBytes(clips, audioOverlay, watermark);
+    if (totalBytes > MAX_DRAFT_BYTES) return;
+
+    const timer = window.setTimeout(() => {
+      const draft = serializeDraft({
+        projectName,
+        exportMode,
+        exportPreset,
+        transitions,
+        clips,
+        audioOverlay,
+        textOverlays,
+        watermark,
+      });
+      saveDraft(draft).catch(() => {});
+    }, 600);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    audioOverlay,
+    clips,
+    exportMode,
+    exportPreset,
+    projectName,
+    textOverlays,
+    transitions,
+    watermark,
+  ]);
+
+  // History-aware blob URL garbage collection
   useEffect(() => {
     const referenced = collectHistoryUrls(history);
-    // Register any newly introduced blob URLs (e.g. from audioOverlay or watermark uploads)
     for (const url of referenced) {
       if (url.startsWith("blob:")) {
         ownedUrlsRef.current.add(url);
@@ -179,7 +233,6 @@ export default function Home() {
   );
 
   // Propagate async thumbnail/waveform analysis across past, present, and future snapshots
-  // so undoing/redoing never restores empty analysis arrays.
   const enrichClipAcrossHistory = useCallback(
     (clipId: string, patch: Partial<Pick<Clip, "thumbnails" | "waveform">>) => {
       const applyToSnap = (snap: EditorSnapshot): EditorSnapshot => {
@@ -199,6 +252,113 @@ export default function Home() {
     },
     []
   );
+
+  const handleRestoreDraft = useCallback(() => {
+    if (!pendingDraft) return;
+    const myGen = ++projectGenRef.current;
+
+    const restoredClips: Clip[] = pendingDraft.clips.map((pc) => {
+      const file = new File([pc.file], pc.name, {
+        type: pc.type || "video/mp4",
+      });
+      const url = URL.createObjectURL(file);
+      return {
+        id: pc.id,
+        file,
+        url,
+        name: pc.name,
+        duration: pc.duration,
+        width: pc.width,
+        height: pc.height,
+        cuts: pc.cuts,
+        removedSegments: pc.removedSegments,
+        thumbnails: [],
+        waveform: [],
+        adjustments: { ...DEFAULT_CLIP_ADJUSTMENTS, ...pc.adjustments },
+      };
+    });
+
+    const restoredAudio: AudioOverlay | null = pendingDraft.audioOverlay
+      ? (() => {
+          const pa = pendingDraft.audioOverlay;
+          const file = new File([pa.file], pa.name, {
+            type: pa.type || "audio/mpeg",
+          });
+          return {
+            file,
+            name: pa.name,
+            url: URL.createObjectURL(file),
+            volume: pa.volume,
+            ducking: pa.ducking,
+            duckAmount: pa.duckAmount,
+            startTime: pa.startTime,
+            endTime: pa.endTime,
+          };
+        })()
+      : null;
+
+    const restoredWatermark: WatermarkOverlay = (() => {
+      const pw = pendingDraft.watermark;
+      if (pw.imageFile) {
+        const imgFile = new File(
+          [pw.imageFile],
+          pw.imageName || "watermark.png",
+          { type: pw.imageType || "image/png" }
+        );
+        return {
+          enabled: pw.enabled,
+          text: pw.text,
+          imageFile: imgFile,
+          imageUrl: URL.createObjectURL(imgFile),
+          position: pw.position,
+          opacity: pw.opacity,
+        };
+      }
+      return {
+        enabled: pw.enabled,
+        text: pw.text,
+        imageFile: null,
+        imageUrl: null,
+        position: pw.position,
+        opacity: pw.opacity,
+      };
+    })();
+
+    setProjectName(pendingDraft.projectName || "Untitled Project");
+    setExportMode(pendingDraft.exportMode || "copy");
+    setHistory(
+      createHistory({
+        clips: restoredClips,
+        transitions: { ...DEFAULT_TRANSITIONS, ...pendingDraft.transitions },
+        audioOverlay: restoredAudio,
+        textOverlays: pendingDraft.textOverlays || [],
+        watermark: restoredWatermark,
+        exportPreset: {
+          ...DEFAULT_EXPORT_PRESET,
+          ...pendingDraft.exportPreset,
+        },
+      })
+    );
+    setActiveClipId(restoredClips[0]?.id ?? null);
+    setCurrentTime(0);
+    setPendingDraft(null);
+
+    for (const clip of restoredClips) {
+      extractThumbnails(clip.url, clip.duration, 10).then((thumbs) => {
+        if (projectGenRef.current !== myGen || thumbs.length === 0) return;
+        enrichClipAcrossHistory(clip.id, { thumbnails: thumbs });
+      });
+      extractWaveform(clip.file, 80).then((waveform) => {
+        if (projectGenRef.current !== myGen || waveform.length === 0) return;
+        enrichClipAcrossHistory(clip.id, { waveform });
+      });
+    }
+  }, [enrichClipAcrossHistory, pendingDraft]);
+
+  const handleDiscardDraft = useCallback(() => {
+    setPendingDraft(null);
+    clearDraft().catch(() => {});
+  }, []);
 
   const handleUndo = useCallback(() => {
     setHistory((prev) => undoHistory(prev));
@@ -286,8 +446,9 @@ export default function Home() {
         return;
       }
 
+      setPendingDraft(null);
+
       if (replaceExisting) {
-        // History-aware URL cleanup effect automatically revokes all URLs from replaced past/present/future
         setHistory(
           createHistory({
             ...INITIAL_SNAPSHOT,
@@ -601,6 +762,42 @@ export default function Home() {
         error={error}
         onClearError={clearError}
       />
+
+      {/* Auto-saved draft restore banner */}
+      {clips.length === 0 && pendingDraft && (
+        <div
+          role="status"
+          className="px-4 py-2 bg-accent/10 border-b border-accent/25 flex items-center justify-between gap-3 text-xs shrink-0"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <History size={14} className="text-accent shrink-0" />
+            <span className="truncate">
+              Unsaved draft found:{" "}
+              <strong className="font-semibold">
+                {pendingDraft.projectName}
+              </strong>{" "}
+              ({pendingDraft.clips.length}{" "}
+              {pendingDraft.clips.length === 1 ? "clip" : "clips"})
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={handleRestoreDraft}
+              className="px-2.5 py-1 rounded bg-accent text-white font-medium hover:bg-accent-hover transition-colors"
+            >
+              Restore Draft
+            </button>
+            <button
+              onClick={handleDiscardDraft}
+              className="flex items-center gap-1 px-2 py-1 rounded bg-surface-alt hover:bg-border text-muted hover:text-foreground transition-colors"
+              title="Discard saved draft"
+            >
+              <Trash2 size={12} />
+              <span>Discard</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="flex flex-1 min-h-0">
         <div className="flex-1 flex flex-col p-3 gap-3 min-w-0 min-h-0">

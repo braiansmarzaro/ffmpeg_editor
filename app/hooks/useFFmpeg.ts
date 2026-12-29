@@ -22,8 +22,10 @@ import {
   renderTextWatermarkToPng,
 } from "../utils/mediaAnalysis";
 
-const CORE_MT_URL = "https://unpkg.com/@ffmpeg/core-mt@0.12.6/dist/esm";
-const CORE_ST_URL = "https://unpkg.com/@ffmpeg/core@0.12.6/dist/esm";
+const LOCAL_CORE_MT_URL = "/ffmpeg/core-mt";
+const LOCAL_CORE_ST_URL = "/ffmpeg/core";
+const CDN_CORE_MT_URL = "https://unpkg.com/@ffmpeg/core-mt@0.12.6/dist/esm";
+const CDN_CORE_ST_URL = "https://unpkg.com/@ffmpeg/core@0.12.6/dist/esm";
 
 function getWatermarkOverlayCoords(position: WatermarkPosition): string {
   const pad = 20;
@@ -147,40 +149,39 @@ export function useFFmpeg() {
     setError(null);
     setStage("Loading FFmpeg WebAssembly engine...");
 
-    const localFfmpeg = new FFmpeg();
-    ffmpegRef.current = localFfmpeg;
+    const classWorkerURL =
+      typeof window !== "undefined"
+        ? `${window.location.origin}/ffmpeg/worker/worker.js`
+        : "/ffmpeg/worker/worker.js";
 
-    const loadCore = async (
+    const loadCandidate = async (
       baseUrl: string,
       withWorker: boolean
-    ): Promise<boolean> => {
+    ): Promise<FFmpeg | null> => {
       const coreURL = await toBlobURL(
         `${baseUrl}/ffmpeg-core.js`,
         "text/javascript"
       );
-      if (isStale()) return false;
+      if (isStale()) return null;
       const wasmURL = await toBlobURL(
         `${baseUrl}/ffmpeg-core.wasm`,
         "application/wasm"
       );
-      if (isStale()) return false;
+      if (isStale()) return null;
 
+      let workerURL: string | undefined;
       if (withWorker) {
-        const workerURL = await toBlobURL(
+        workerURL = await toBlobURL(
           `${baseUrl}/ffmpeg-core.worker.js`,
           "text/javascript"
         );
-        if (isStale()) return false;
-        await localFfmpeg.load({ coreURL, wasmURL, workerURL });
-      } else {
-        await localFfmpeg.load({ coreURL, wasmURL });
+        if (isStale()) return null;
       }
-      return !isStale();
-    };
 
-    try {
-      localFfmpeg.on("progress", ({ progress: p }) => {
-        if (ffmpegRef.current !== localFfmpeg) return;
+      const candidateFfmpeg = new FFmpeg();
+      ffmpegRef.current = candidateFfmpeg;
+      candidateFfmpeg.on("progress", ({ progress: p }) => {
+        if (ffmpegRef.current !== candidateFfmpeg) return;
         const clamped = Math.min(1, Math.max(0, isFinite(p) ? p : 0));
         const { current, total } = stepRef.current;
         const overall = Math.round(
@@ -189,30 +190,74 @@ export function useFFmpeg() {
         setProgress(Math.min(99, Math.max(0, overall)));
       });
 
+      try {
+        await candidateFfmpeg.load({
+          classWorkerURL,
+          coreURL,
+          wasmURL,
+          ...(workerURL ? { workerURL } : {}),
+        });
+      } catch (err) {
+        try {
+          candidateFfmpeg.terminate();
+        } catch {
+          // Ignore
+        }
+        if (ffmpegRef.current === candidateFfmpeg) {
+          ffmpegRef.current = null;
+        }
+        throw err;
+      }
+
+      if (isStale()) {
+        try {
+          candidateFfmpeg.terminate();
+        } catch {
+          // Ignore
+        }
+        return null;
+      }
+      return candidateFfmpeg;
+    };
+
+    try {
       const canUseMT =
         typeof window !== "undefined" &&
         window.crossOriginIsolated &&
         typeof SharedArrayBuffer !== "undefined";
 
-      let ok = false;
-      if (canUseMT) {
+      const candidates: Array<{ url: string; withWorker: boolean }> = canUseMT
+        ? [
+            { url: LOCAL_CORE_MT_URL, withWorker: true },
+            { url: LOCAL_CORE_ST_URL, withWorker: false },
+            { url: CDN_CORE_MT_URL, withWorker: true },
+            { url: CDN_CORE_ST_URL, withWorker: false },
+          ]
+        : [
+            { url: LOCAL_CORE_ST_URL, withWorker: false },
+            { url: CDN_CORE_ST_URL, withWorker: false },
+          ];
+
+      let loadedInstance: FFmpeg | null = null;
+      let lastErr: unknown = null;
+      for (const candidate of candidates) {
+        if (isStale()) return false;
         try {
-          ok = await loadCore(CORE_MT_URL, true);
-        } catch {
-          if (isStale()) return false;
-          ok = await loadCore(CORE_ST_URL, false);
+          loadedInstance = await loadCandidate(
+            candidate.url,
+            candidate.withWorker
+          );
+          if (loadedInstance) break;
+        } catch (err) {
+          lastErr = err;
         }
-      } else {
-        ok = await loadCore(CORE_ST_URL, false);
       }
 
-      if (!ok || isStale()) {
-        try {
-          localFfmpeg.terminate();
-        } catch {
-          // Ignore
-        }
-        return false;
+      if (!loadedInstance) {
+        if (isStale()) return false;
+        throw lastErr instanceof Error
+          ? lastErr
+          : new Error("Failed to load FFmpeg core assets");
       }
 
       setLoaded(true);
@@ -222,9 +267,6 @@ export function useFFmpeg() {
       const message =
         err instanceof Error ? err.message : "Failed to load FFmpeg engine";
       setError(`FFmpeg failed to initialize: ${message}`);
-      if (ffmpegRef.current === localFfmpeg) {
-        ffmpegRef.current = null;
-      }
       return false;
     } finally {
       if (!isStale()) {
