@@ -324,6 +324,7 @@ export default function ClipProperties({
                     </div>
                     <input
                       type="range"
+                      aria-label="Playback speed"
                       min={0.5}
                       max={2}
                       step={0.1}
@@ -364,6 +365,7 @@ export default function ClipProperties({
                     </div>
                     <input
                       type="range"
+                      aria-label="Clip volume"
                       min={0}
                       max={1}
                       step={0.05}

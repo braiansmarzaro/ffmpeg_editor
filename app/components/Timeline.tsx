@@ -97,6 +97,7 @@ export default function Timeline({
   onTextOverlayTimingChange,
 }: TimelineProps) {
   const trackRef = useRef<HTMLDivElement>(null);
+  const dragCommittedRef = useRef(false);
   const [dragging, setDragging] = useState<DragState | null>(null);
   const [bladeMode, setBladeMode] = useState(false);
   const [bladePreview, setBladePreview] = useState<number | null>(null);
@@ -390,7 +391,17 @@ export default function Timeline({
 
   // Drag handling for playhead, cut markers, caption bars, and audio overlay bar
   useEffect(() => {
-    if (!dragging) return;
+    if (!dragging) {
+      dragCommittedRef.current = false;
+      return;
+    }
+
+    const ensureTransaction = () => {
+      if (!dragCommittedRef.current) {
+        dragCommittedRef.current = true;
+        onBeginTransaction();
+      }
+    };
 
     const handleMouseMove = (e: MouseEvent) => {
       if (dragging.type === "playhead") {
@@ -408,93 +419,100 @@ export default function Timeline({
           idx === clip.cuts.length - 1
             ? clip.duration - 0.1
             : clip.cuts[idx + 1] - 0.1;
+        const nextCut = clamp(localTime, minTime, maxTime);
+        if (Math.abs(nextCut - clip.cuts[idx]) <= 0.0005) return;
+        ensureTransaction();
         const newCuts = [...clip.cuts];
-        newCuts[idx] = clamp(localTime, minTime, maxTime);
+        newCuts[idx] = nextCut;
         onUpdateClipCuts(clip.id, newCuts, clip.removedSegments, false);
       } else if (dragging.type === "caption") {
         const dt = getDeltaTimeFromPx(e.clientX - dragging.originX);
         const minLen = 0.2;
+        let nextStart = dragging.origStart;
+        let nextEnd = dragging.origEnd;
         if (dragging.edge === "move") {
           const spanLen = dragging.origEnd - dragging.origStart;
-          const nextStart = clamp(
-            dragging.origStart + dt,
-            0,
-            Math.max(0, totalDuration - spanLen)
+          nextStart = Number(
+            clamp(
+              dragging.origStart + dt,
+              0,
+              Math.max(0, totalDuration - spanLen)
+            ).toFixed(2)
           );
-          onTextOverlayTimingChange(
-            dragging.id,
-            Number(nextStart.toFixed(2)),
-            Number((nextStart + spanLen).toFixed(2))
-          );
+          nextEnd = Number((nextStart + spanLen).toFixed(2));
         } else if (dragging.edge === "start") {
-          const nextStart = clamp(
-            dragging.origStart + dt,
-            0,
-            dragging.origEnd - minLen
-          );
-          onTextOverlayTimingChange(
-            dragging.id,
-            Number(nextStart.toFixed(2)),
-            dragging.origEnd
+          nextStart = Number(
+            clamp(dragging.origStart + dt, 0, dragging.origEnd - minLen).toFixed(
+              2
+            )
           );
         } else {
-          const nextEnd = clamp(
-            dragging.origEnd + dt,
-            dragging.origStart + minLen,
-            totalDuration
-          );
-          onTextOverlayTimingChange(
-            dragging.id,
-            dragging.origStart,
-            Number(nextEnd.toFixed(2))
+          nextEnd = Number(
+            clamp(
+              dragging.origEnd + dt,
+              dragging.origStart + minLen,
+              totalDuration
+            ).toFixed(2)
           );
         }
+        if (
+          nextStart === dragging.origStart &&
+          nextEnd === dragging.origEnd &&
+          !dragCommittedRef.current
+        ) {
+          return;
+        }
+        ensureTransaction();
+        onTextOverlayTimingChange(dragging.id, nextStart, nextEnd);
       } else if (dragging.type === "audio") {
         const dt = getDeltaTimeFromPx(e.clientX - dragging.originX);
         const minLen = 0.3;
+        let nextStart = dragging.origStart;
+        let nextEnd = dragging.origEnd;
         if (dragging.edge === "move") {
           const spanLen = dragging.origEnd - dragging.origStart;
-          const nextStart = clamp(
-            dragging.origStart + dt,
-            0,
-            Math.max(0, totalDuration - spanLen)
+          nextStart = Number(
+            clamp(
+              dragging.origStart + dt,
+              0,
+              Math.max(0, totalDuration - spanLen)
+            ).toFixed(2)
           );
-          const nextEnd = nextStart + spanLen;
-          onAudioOverlayTimingChange(
-            Number(nextStart.toFixed(2)),
-            nextEnd >= totalDuration - 0.05
-              ? null
-              : Number(nextEnd.toFixed(2))
-          );
+          nextEnd = Number((nextStart + spanLen).toFixed(2));
         } else if (dragging.edge === "start") {
-          const nextStart = clamp(
-            dragging.origStart + dt,
-            0,
-            dragging.origEnd - minLen
-          );
-          onAudioOverlayTimingChange(
-            Number(nextStart.toFixed(2)),
-            dragging.origEnd >= totalDuration - 0.05
-              ? null
-              : dragging.origEnd
+          nextStart = Number(
+            clamp(dragging.origStart + dt, 0, dragging.origEnd - minLen).toFixed(
+              2
+            )
           );
         } else {
-          const nextEnd = clamp(
-            dragging.origEnd + dt,
-            dragging.origStart + minLen,
-            totalDuration
-          );
-          onAudioOverlayTimingChange(
-            dragging.origStart,
-            nextEnd >= totalDuration - 0.05
-              ? null
-              : Number(nextEnd.toFixed(2))
+          nextEnd = Number(
+            clamp(
+              dragging.origEnd + dt,
+              dragging.origStart + minLen,
+              totalDuration
+            ).toFixed(2)
           );
         }
+        if (
+          nextStart === dragging.origStart &&
+          nextEnd === dragging.origEnd &&
+          !dragCommittedRef.current
+        ) {
+          return;
+        }
+        ensureTransaction();
+        onAudioOverlayTimingChange(
+          nextStart,
+          nextEnd >= totalDuration - 0.05 ? null : nextEnd
+        );
       }
     };
 
-    const handleMouseUp = () => setDragging(null);
+    const handleMouseUp = () => {
+      dragCommittedRef.current = false;
+      setDragging(null);
+    };
 
     window.addEventListener("mousemove", handleMouseMove);
     window.addEventListener("mouseup", handleMouseUp);
@@ -508,6 +526,7 @@ export default function Timeline({
     getDeltaTimeFromPx,
     getTimeFromX,
     onAudioOverlayTimingChange,
+    onBeginTransaction,
     onSeek,
     onTextOverlayTimingChange,
     onUpdateClipCuts,
@@ -854,7 +873,6 @@ export default function Timeline({
                         onMouseDown={(e) => {
                           e.preventDefault();
                           e.stopPropagation();
-                          onBeginTransaction();
                           setDragging({
                             type: "cut",
                             clipId: clip.id,
@@ -939,7 +957,6 @@ export default function Timeline({
                     onMouseDown={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
-                      onBeginTransaction();
                       setDragging({
                         type: "caption",
                         id: cap.id,
@@ -960,7 +977,6 @@ export default function Timeline({
                       onMouseDown={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
-                        onBeginTransaction();
                         setDragging({
                           type: "caption",
                           id: cap.id,
@@ -980,7 +996,6 @@ export default function Timeline({
                       onMouseDown={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
-                        onBeginTransaction();
                         setDragging({
                           type: "caption",
                           id: cap.id,
@@ -1016,7 +1031,6 @@ export default function Timeline({
                 onMouseDown={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
-                  onBeginTransaction();
                   setDragging({
                     type: "audio",
                     edge: "move",
@@ -1058,7 +1072,6 @@ export default function Timeline({
                   onMouseDown={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
-                    onBeginTransaction();
                     setDragging({
                       type: "audio",
                       edge: "start",
@@ -1106,7 +1119,6 @@ export default function Timeline({
                   onMouseDown={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
-                    onBeginTransaction();
                     setDragging({
                       type: "audio",
                       edge: "end",

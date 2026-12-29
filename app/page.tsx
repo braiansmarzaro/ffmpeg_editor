@@ -150,10 +150,14 @@ export default function Home() {
     }
   }, []);
 
-  // Push an editable state mutation onto the undo stack
+  // Push an editable state mutation onto the undo stack (skipping no-op updates)
   const commitEdit = useCallback(
     (updater: (prev: EditorSnapshot) => EditorSnapshot) => {
-      setHistory((prev) => pushHistory(prev, updater(prev.present)));
+      setHistory((prev) => {
+        const next = updater(prev.present);
+        if (next === prev.present) return prev;
+        return pushHistory(prev, next);
+      });
     },
     []
   );
@@ -416,13 +420,19 @@ export default function Home() {
 
   const handleAudioOverlayTimingChange = useCallback(
     (startTime: number, endTime: number | null, commit = false) => {
-      const updater = (prev: EditorSnapshot): EditorSnapshot =>
-        prev.audioOverlay
-          ? {
-              ...prev,
-              audioOverlay: { ...prev.audioOverlay, startTime, endTime },
-            }
-          : prev;
+      const updater = (prev: EditorSnapshot): EditorSnapshot => {
+        if (!prev.audioOverlay) return prev;
+        if (
+          prev.audioOverlay.startTime === startTime &&
+          prev.audioOverlay.endTime === endTime
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          audioOverlay: { ...prev.audioOverlay, startTime, endTime },
+        };
+      };
       if (commit) {
         commitEdit(updater);
       } else {
