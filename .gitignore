@@ -42,3 +42,10 @@ next-env.d.ts
 
 *.csv
 *.pyc
+
+# self-hosted ffmpeg wasm (synced via npm run sync:ffmpeg)
+/public/ffmpeg/
+
+# playwright
+/playwright-report/
+/test-results/

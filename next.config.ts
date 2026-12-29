@@ -16,6 +16,19 @@ const nextConfig: NextConfig = {
           },
         ],
       },
+      {
+        source: "/ffmpeg/:path*",
+        headers: [
+          {
+            key: "Cross-Origin-Resource-Policy",
+            value: "same-origin",
+          },
+          {
+            key: "Cache-Control",
+            value: "public, max-age=0, must-revalidate",
+          },
+        ],
+      },
     ];
   },
 };
